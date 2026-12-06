@@ -25,6 +25,7 @@ serializes builds.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Sequence
 from typing import Any
@@ -92,11 +93,16 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
             # Keep interruptible=True (the default) so Ctrl-C stops meshing
             # gracefully; this is also why initialization needs the main thread.
             gmsh.initialize()
+            # Record Gmsh's messages so a BuildError can carry the full log. In a
+            # caller-owned session the caller decides whether the logger runs.
+            gmsh.logger.start()
         added = False
         saved_options: list[tuple[str, float | int | str]] = []
+        previous_model = ""
         try:
             if not owned:
                 saved_options = _snapshot_options(gmsh, settings)
+                previous_model = gmsh.model.getCurrent()
             gmsh.model.add("shapemesh")
             added = True
             _apply_settings(gmsh, settings)
@@ -109,9 +115,11 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
             if added:
                 gmsh.model.remove()
             if owned:
+                gmsh.logger.stop()
                 gmsh.finalize()
             else:
                 _restore_options(gmsh, saved_options)
+                _restore_current_model(gmsh, previous_model)
 
 
 def _normalize_shapes(shapes: Shape | Sequence[Shape]) -> list[Shape]:
@@ -179,6 +187,14 @@ def _restore_options(gmsh: Any, options: list[tuple[str, float | int | str]]) ->
             gmsh.option.setNumber(name, value)
 
 
+def _restore_current_model(gmsh: Any, name: str) -> None:
+    if not name:
+        return
+    # The caller's model may already be gone; then there is nothing to restore.
+    with contextlib.suppress(Exception):
+        gmsh.model.setCurrent(name)
+
+
 def _capture_log(gmsh: Any) -> str:
     try:
         lines = list(gmsh.logger.get())
@@ -188,7 +204,7 @@ def _capture_log(gmsh: Any) -> str:
         last_error = gmsh.logger.getLastError()
     except Exception:
         last_error = ""
-    if last_error and last_error not in lines:
+    if last_error and not any(last_error in line for line in lines):
         lines.append(last_error)
     return "\n".join(lines)
 

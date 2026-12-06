@@ -24,7 +24,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "gmsh>=4.0",
+    "gmsh>=4.12",
     "numpy>=2.0",
 ]
 

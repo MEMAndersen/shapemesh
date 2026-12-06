@@ -104,6 +104,44 @@ jobs:
       - name: Run tests
         run: uv run --no-sync pytest -q -W error
 
+  test-lowest-gmsh:
+    name: Test (lowest supported Gmsh 4.12.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Gmsh system libraries (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libglu1-mesa libgl1 libxrender1 libxcursor1 libxft2 \
+            libxinerama1 libfontconfig1
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install dependencies with the lowest supported Gmsh
+        run: |
+          uv sync --locked --python 3.12
+          uv pip install "gmsh==4.12.0"
+
+      - name: Verify Gmsh version
+        run: uv run --no-sync python -c "import gmsh; assert gmsh.__version__ == '4.12.0', gmsh.__version__"
+
+      - name: Run tests
+        run: uv run --no-sync pytest -q -W error
+
   package:
     name: Build and verify distributions
     runs-on: ubuntu-latest
