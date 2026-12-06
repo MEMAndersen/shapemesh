@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import os
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -72,6 +73,10 @@ __all__ = [
     "Vec3",
     "Vec3Like",
 ]
+
+
+# Warnings skip frames in this package so they point at the caller.
+_PACKAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "")
 
 
 def _validate_label(label: str | None) -> str | None:
@@ -146,7 +151,7 @@ class Shape:
             warnings.warn(
                 f"label {self.label!r} was stripped of surrounding whitespace to {label!r}",
                 UserWarning,
-                stacklevel=2,
+                skip_file_prefixes=(_PACKAGE_DIR,),
             )
             object.__setattr__(self, "label", label)
 
@@ -431,7 +436,11 @@ class Line(Shape):
         occ = gmsh.model.occ
         p1 = occ.addPoint(self.start.x, self.start.y, self.start.z, 0.0)
         p2 = occ.addPoint(self.end.x, self.end.y, self.end.z, 0.0)
-        return [(1, occ.addLine(p1, p2))]
+        return [(1, self._realize_between(gmsh, p1, p2))]
+
+    def _realize_between(self, gmsh: Any, start_tag: int, end_tag: int) -> int:
+        """Realize the segment between existing OCC points and return its curve tag."""
+        return gmsh.model.occ.addLine(start_tag, end_tag)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -739,12 +748,18 @@ class CircleArc(Shape):
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
         occ = gmsh.model.occ
         start = occ.addPoint(self.start.x, self.start.y, self.start.z, 0.0)
+        end_point = self.end
+        end = occ.addPoint(end_point.x, end_point.y, end_point.z, 0.0)
+        return [(1, self._realize_between(gmsh, start, end))]
+
+    def _realize_between(self, gmsh: Any, start_tag: int, end_tag: int) -> int:
+        """Realize the arc between existing OCC points and return its curve tag."""
+        occ = gmsh.model.occ
         midpoint = self._midpoint
         through = occ.addPoint(midpoint.x, midpoint.y, midpoint.z, 0.0)
-        end = occ.addPoint(self.end.x, self.end.y, self.end.z, 0.0)
-        curve = occ.addCircleArc(start, through, end, center=False)
+        curve = occ.addCircleArc(start_tag, through, end_tag, center=False)
         occ.remove([(0, through)], recursive=False)
-        return [(1, curve)]
+        return curve
 
 
 type PathSegment = Line | CircleArc
@@ -865,12 +880,24 @@ class Path(Shape):
         return scale if scale > 0.0 else 1.0
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
+        # Consecutive segments share one OCC point at each joint (placed at the
+        # previous segment's end), so joints that match only within the
+        # connectivity tolerance still form a connected wire.
+        occ = gmsh.model.occ
+        first = self.segments[0].start
+        first_tag = occ.addPoint(first.x, first.y, first.z, 0.0)
+        start_tag = first_tag
+        closed = self.closed
         curves: list[tuple[int, int]] = []
-        for segment in self.segments:
-            realized = segment._realize(gmsh)
-            if len(realized) != 1 or realized[0][0] != 1:
-                raise GeometryError("Path segments must realize as exactly one curve")
-            curves.extend(realized)
+        last_index = len(self.segments) - 1
+        for index, segment in enumerate(self.segments):
+            if index == last_index and closed:
+                end_tag = first_tag
+            else:
+                end = segment.end
+                end_tag = occ.addPoint(end.x, end.y, end.z, 0.0)
+            curves.append((1, segment._realize_between(gmsh, start_tag, end_tag)))
+            start_tag = end_tag
         return curves
 
 
@@ -1269,6 +1296,78 @@ def _validate_polygon(points: tuple[Vec3, ...]) -> None:
     for p in points[1:]:
         if abs(normal.dot(p - origin)) > tol:
             raise GeometryError("Polygon points are not coplanar")
+    if not _polygon_is_simple(points, normal, scale):
+        raise GeometryError("Polygon edges must not intersect or overlap (self-intersecting)")
+
+
+def _polygon_is_simple(points: tuple[Vec3, ...], normal: Vec3, scale: float) -> bool:
+    """Return whether the closed boundary through ``points`` is a simple polygon.
+
+    The points are projected onto the polygon plane. Non-adjacent edges must
+    not touch, and adjacent edges must not fold back onto each other.
+    """
+    _, u_axis, v_axis = _plane_axes(normal, None)
+    uv = [(p.dot(u_axis), p.dot(v_axis)) for p in points]
+    n = len(uv)
+    # Orientation values are areas, so compare them against a squared length.
+    eps = COLLINEARITY_TOLERANCE * scale * scale
+    edges = [(uv[i], uv[(i + 1) % n]) for i in range(n)]
+
+    for i in range(n):
+        a, b = edges[i]
+        c = edges[(i + 1) % n][1]
+        # Adjacent edges a->b and b->c fold back if c lies on the ray b->a.
+        if abs(_orient(b, a, c)) <= eps and _dot2(a, b, c) > 0.0:
+            return False
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # first and last edges share a vertex
+            if _segments_intersect(a, b, *edges[j], eps):
+                return False
+    return True
+
+
+def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    """Twice the signed area of the triangle ``abc``."""
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _dot2(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    """Dot product of ``a - b`` and ``c - b``."""
+    return (a[0] - b[0]) * (c[0] - b[0]) + (a[1] - b[1]) * (c[1] - b[1])
+
+
+def _on_segment(
+    p: tuple[float, float], q: tuple[float, float], r: tuple[float, float], eps: float
+) -> bool:
+    """Whether ``r``, known to be collinear with ``pq``, lies within the segment ``pq``."""
+    length_sq = (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2
+    t = (r[0] - p[0]) * (q[0] - p[0]) + (r[1] - p[1]) * (q[1] - p[1])
+    return -eps <= t <= length_sq + eps
+
+
+def _segments_intersect(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    q1: tuple[float, float],
+    q2: tuple[float, float],
+    eps: float,
+) -> bool:
+    """Whether two closed 2D segments intersect, touching included."""
+    d1 = _orient(q1, q2, p1)
+    d2 = _orient(q1, q2, p2)
+    d3 = _orient(p1, p2, q1)
+    d4 = _orient(p1, p2, q2)
+    if ((d1 > eps and d2 < -eps) or (d1 < -eps and d2 > eps)) and (
+        (d3 > eps and d4 < -eps) or (d3 < -eps and d4 > eps)
+    ):
+        return True
+    return (
+        (abs(d1) <= eps and _on_segment(q1, q2, p1, eps))
+        or (abs(d2) <= eps and _on_segment(q1, q2, p2, eps))
+        or (abs(d3) <= eps and _on_segment(p1, p2, q1, eps))
+        or (abs(d4) <= eps and _on_segment(p1, p2, q2, eps))
+    )
 
 
 def _find_polygon_normal(points: tuple[Vec3, ...]) -> Vec3 | None:

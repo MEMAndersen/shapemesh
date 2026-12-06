@@ -25,4 +25,5 @@ own main thread and its own Gmsh session.
 - `shapemesh` finalizes Gmsh only if it initialized it.
 - When a build uses an existing Gmsh session, every global option touched by the
   build is restored during cleanup, including after failures.
-- A new model is created per build and removed before release.
+- A new model is created per build and removed before release. In an existing
+  session the caller's current model is made current again afterwards.
