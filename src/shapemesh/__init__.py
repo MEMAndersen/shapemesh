@@ -25,6 +25,7 @@ from .errors import (
     GeometryError,
     LabelError,
     MeshFormatError,
+    ShapeFormatError,
     ShapeMeshError,
 )
 from .mesh import (
@@ -66,6 +67,7 @@ from .shapes import (
     Vec3,
     Vec3Like,
 )
+from .shapes_io import load_shapes, save_shapes, shapes_from_dict, shapes_to_dict
 
 # Hatchling reads this value; keep it as the single source of truth.
 __version__ = "0.3.0"
@@ -106,6 +108,7 @@ __all__ = [
     "Revolve",
     "Rotate",
     "Shape",
+    "ShapeFormatError",
     "ShapeMeshError",
     "Sphere",
     "Translate",
@@ -114,4 +117,8 @@ __all__ = [
     "Vec3",
     "Vec3Like",
     "build",
+    "load_shapes",
+    "save_shapes",
+    "shapes_from_dict",
+    "shapes_to_dict",
 ]

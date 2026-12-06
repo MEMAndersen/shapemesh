@@ -35,6 +35,8 @@ belonging to each labelled shape.
   passed variadically or as a single sequence.
 - **Overlapping physical groups:** labels are preserved across Gmsh fragment
   remapping, so an intersection volume can belong to multiple groups.
+- **Saved shape graphs:** `save_shapes` / `load_shapes` round-trip shapes and
+  mesh settings through JSON, with no Gmsh needed.
 - **MSH 4.1 ASCII I/O:** read and write entity-classified meshes, with or
   without Gmsh running.
 - **Typed public API:** NumPy-based data model, PEP 561 `py.typed` marker, and
@@ -111,6 +113,7 @@ Examples covering structural workflows and element-node data access live in
 
 - [Design baseline](https://github.com/MEMAndersen/shapemesh/blob/main/design-v1.md)
 - [Labels and physical groups](https://github.com/MEMAndersen/shapemesh/blob/main/docs/labels.md)
+- [Saving shapes](https://github.com/MEMAndersen/shapemesh/blob/main/docs/serialization.md)
 - [Thread safety](https://github.com/MEMAndersen/shapemesh/blob/main/docs/threading.md)
 - [Gmsh version policy](https://github.com/MEMAndersen/shapemesh/blob/main/docs/version-policy.md)
 

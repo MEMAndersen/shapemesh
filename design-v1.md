@@ -20,6 +20,7 @@ The design keeps the useful part of the Rust pipeline while dropping the Rust FF
 - Provide deterministic label → physical group semantics.
 - Use the official `gmsh` Python API; no C FFI.
 - Serialize to and from MSH 4.1 ASCII, including overlapping physical groups.
+- Save and load shape graphs and mesh settings as JSON (see [docs/serialization.md](docs/serialization.md)).
 - Serialize builds; document thread safety.
 - Provide a strict, typed public API.
 
@@ -81,11 +82,13 @@ shapemesh/
 │       ├── settings.py
 │       ├── mesh.py        # Mesh + MSH 4.1 reader/writer
 │       ├── builder.py
+│       ├── shapes_io.py   # JSON save/load of shape graphs
 │       └── errors.py
 └── tests/
     ├── test_shapes.py
     ├── test_settings.py
     ├── test_mesh_io.py
+    ├── test_shapes_io.py
     ├── test_primitives.py
     ├── test_booleans.py
     ├── test_transforms.py
@@ -197,11 +200,13 @@ ShapeMeshError(Exception)
 ├── GeometryError(ShapeMeshError, ValueError)   # invalid shape, empty boolean result
 ├── LabelError(ShapeMeshError, ValueError)      # invalid or conflicting labels
 ├── MeshFormatError(ShapeMeshError, ValueError) # corrupt or unsupported MSH
+├── ShapeFormatError(ShapeMeshError, ValueError) # corrupt or unsupported saved shapes
 └── BuildError(ShapeMeshError, RuntimeError)    # Gmsh failure; carries log text
 ```
 
 - `BuildError` exposes `log: str`.
 - MSH format problems raise `MeshFormatError`.
+- Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node index and type.
 - Settings validation raises `ValueError` (from the dataclass `__post_init__`).
 - Structured library errors (geometry, label, build, MSH-format) all derive from `ShapeMeshError`; settings validation and writer-side data-consistency checks raise plain `ValueError`.
 
@@ -621,6 +626,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Gmsh call failures raise `BuildError` with the last Gmsh log text.
 - Empty boolean results raise `GeometryError`.
 - MSH format problems raise `MeshFormatError`.
+- Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node index and type.
 - Before finalizing Gmsh, capture `gmsh.logger.get()` / `getLastError()` so the log survives cleanup.
 - Error messages include the shape index, label, and operation where possible.
 
