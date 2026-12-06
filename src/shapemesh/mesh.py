@@ -242,12 +242,26 @@ class NodeTable:
     _lookup: _NodeLookup | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        _freeze(self.tags)
-        _freeze(self.coords)
-        if self.entity_dim is not None:
-            _freeze(self.entity_dim)
-        if self.entity_tag is not None:
-            _freeze(self.entity_tag)
+        tags = _frozen_copy(self.tags)
+        coords = _frozen_copy(self.coords)
+        if tags.ndim != 1:
+            raise ValueError(f"node tags must be one-dimensional, got shape {tags.shape}")
+        if tags.size and not np.issubdtype(tags.dtype, np.integer):
+            raise ValueError(f"node tags must be integers, got dtype {tags.dtype}")
+        if coords.shape != (tags.shape[0], 3):
+            raise ValueError(
+                f"node coords must have shape ({tags.shape[0]}, 3), got {coords.shape}"
+            )
+        object.__setattr__(self, "tags", tags)
+        object.__setattr__(self, "coords", coords)
+        for name in ("entity_dim", "entity_tag"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            array = _frozen_copy(value)
+            if array.shape != tags.shape:
+                raise ValueError(f"node {name} must have shape {tags.shape}, got {array.shape}")
+            object.__setattr__(self, name, array)
 
     def __repr__(self) -> str:
         return f"NodeTable(nodes={int(self.tags.shape[0])})"
@@ -330,6 +344,25 @@ class ElementBlock:
     type: ElementType
     tags: np.ndarray  # (M,) int
     connectivity: np.ndarray  # (M, k) int, global node tags
+
+    def __post_init__(self) -> None:
+        tags = _frozen_copy(self.tags)
+        connectivity = _frozen_copy(self.connectivity)
+        if tags.ndim != 1:
+            raise ValueError(f"element tags must be one-dimensional, got shape {tags.shape}")
+        if connectivity.ndim != 2 or connectivity.shape[0] != tags.shape[0]:
+            raise ValueError(
+                f"element connectivity must have shape ({tags.shape[0]}, k), "
+                f"got {connectivity.shape}"
+            )
+        expected = _NODE_COUNT.get(self.type) if isinstance(self.type, ElementType) else None
+        if expected is not None and connectivity.shape[1] != expected:
+            raise ValueError(
+                f"element connectivity for {self.type.name} must have {expected} columns, "
+                f"got {connectivity.shape[1]}"
+            )
+        object.__setattr__(self, "tags", tags)
+        object.__setattr__(self, "connectivity", connectivity)
 
     def __repr__(self) -> str:
         return (
@@ -430,6 +463,15 @@ class TypeBlockView:
 def _freeze(arr: np.ndarray) -> np.ndarray:
     arr.setflags(write=False)
     return arr
+
+
+def _frozen_copy(value: ArrayLike) -> np.ndarray:
+    """Return a read-only array that shares no memory with ``value``.
+
+    A copy is always taken: freezing the caller's array in place would change
+    their object, and freezing a view would not stop writes through its base.
+    """
+    return _freeze(np.array(value, copy=True))
 
 
 def _normalize_node_query(tags: ArrayLike) -> tuple[np.ndarray, np.ndarray, bool]:
@@ -933,17 +975,7 @@ class Mesh:
         groups: tuple[PhysicalGroup, ...],
         metadata: MeshMetadata,
     ) -> None:
-        _freeze(nodes.tags)
-        _freeze(nodes.coords)
-        entity_dim = nodes.entity_dim
-        entity_tag = nodes.entity_tag
-        if entity_dim is not None:
-            _freeze(entity_dim)
-        if entity_tag is not None:
-            _freeze(entity_tag)
-        for block in elements:
-            _freeze(block.tags)
-            _freeze(block.connectivity)
+        # NodeTable and ElementBlock hold their own read-only copies.
         self._nodes = nodes
         self._elements = elements
         self._entities = entities

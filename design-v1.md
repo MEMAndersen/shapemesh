@@ -140,7 +140,7 @@ Rules:
 - `Path` is an ordered chain of two or more `Line` or `CircleArc` segments, passed either variadically (``Path(line, arc)``) or as one sequence (``Path([line, arc])``), matching the boolean constructors. Consecutive endpoints must coincide within `1e-7 * scale`, and consecutive tangents must agree within a sine tolerance of `1e-7`. A path whose first start and last end coincide is closed and must also be tangent-continuous at the closure. Segment labels are consumed; the `Path` label applies to every realized curve.
 - `Polyline` exposes read-only `start` and `end` properties returning `points[0]` and `points[-1]`; a closed polyline has equal endpoints.
 - `Point` is rejected as a vertex coordinate; use `.coord`.
-- `label` is keyword-only, non-empty, stripped, at most 127 characters (a defensive cap; MSH 4.1 imposes no such limit), and must not contain quotes or newlines.
+- `label` is keyword-only, non-empty, stripped, at most 127 characters (a defensive cap; MSH 4.1 imposes no such limit), and must not contain quotes or newlines. When stripping changes the label, a `UserWarning` is attributed to the first stack frame outside the shapemesh package, so it points at the caller.
 - Shapes are frozen and hashable.
 - `a | b`, `a & b`, and `a - b` desugar to binary `Union`, `Intersection`, and `Difference`.
 - N-ary booleans use the explicit classes, accepting either variadic shapes or a single sequence (`Union(a, b, c)` or `Union([a, b, c])`).
@@ -200,7 +200,7 @@ ShapeMeshError(Exception)
 └── BuildError(ShapeMeshError, RuntimeError)    # Gmsh failure; carries log text
 ```
 
-- `BuildError` exposes `log: str`.
+- `BuildError` exposes `log: str`. When shapemesh initializes Gmsh it starts the Gmsh logger for the build, so `log` holds every message plus the last error; in a caller-owned session it holds what the caller's logger recorded plus the last error.
 - MSH format problems raise `MeshFormatError`.
 - Settings validation raises `ValueError` (from the dataclass `__post_init__`).
 - Structured library errors (geometry, label, build, MSH-format) all derive from `ShapeMeshError`; settings validation and writer-side data-consistency checks raise plain `ValueError`.
@@ -271,7 +271,7 @@ keyword operand forms are mutually exclusive.
 
 `Extrude`, `Revolve`, and `ExtrudeAlong` follow the same frozen, hashable node pattern and support `dataclasses.replace`. Each occurrence realizes its operand (and guide) independently, calls one OCC operation, filters the returned entities to the result's top dimension, and removes the now-unused source and guide entities. Operation-local cleanup does not affect other occurrences of the same immutable shape.
 
-`Path` uses the same custom-constructor pattern: it accepts variadic segments or a single sequence, plus a keyword-only `segments` tuple for `dataclasses.replace`. It realizes each segment independently and returns the individual curves; `ExtrudeAlong` builds the transient wire from them. `Path` does not create or track a wire itself.
+`Path` uses the same custom-constructor pattern: it accepts variadic segments or a single sequence, plus a keyword-only `segments` tuple for `dataclasses.replace`. It realizes the segments through shared joint points (each joint sits at the previous segment's end; a closed path reuses its first point) and returns the individual curves; `ExtrudeAlong` builds the transient wire from them. `Path` does not create or track a wire itself.
 
 ### 7.2 Labels and physical groups
 
@@ -359,7 +359,7 @@ mesh.nodes.coords_for(tags)
 - `coords_for` follows the same input rules and returns a new writable array with shape `(3,)` for scalar input or `tags.shape + (3,)` otherwise. In particular, an `(M, k)` connectivity query materializes `M * k * 3` coordinate values.
 - Non-integer values, including booleans and integral-valued floats, raise `TypeError`. Empty queries return empty arrays with the appropriate shape. Missing, negative, and out-of-range tags raise `KeyError` listing up to five missing tags. There is no missing-tag ignore mode.
 - Lookup is built lazily on first use and cached on `NodeTable`; `Mesh` adds no wrappers. Concurrent cache construction is a benign race because all results are identical.
-- All node-aligned arrays are frozen by `NodeTable.__post_init__`, including standalone tables not yet owned by a `Mesh`.
+- `NodeTable.__post_init__` and `ElementBlock.__post_init__` take read-only copies of their arrays (the caller's arrays are left untouched and later writes through a view base cannot leak in) and validate shapes: node `tags` are 1D integers, `coords` is `(N, 3)`, classification arrays are `(N,)`, and element `connectivity` is `(M, k)` with `k` matching the element type when it is known. Violations raise `ValueError`.
 - `read_msh()` validates node-tag uniqueness immediately and raises `MeshFormatError`. A manually constructed `NodeTable` detects duplicates while building its first lookup and raises `ValueError`.
 - The cached strategy is selected in this order:
   1. **Contiguous:** empty tags or strictly ascending tags with unit stride. Lookup is `tag - first_tag`; no auxiliary arrays are cached.
@@ -501,7 +501,7 @@ release lock
 | Point | `occ.addPoint` | 0 |
 | Line | `occ.addLine` | 1 |
 | Polyline | points + individual `occ.addLine` edges | 1 |
-| Path | individual segment realization; no wire | 1 |
+| Path | segment curves through shared joint points; no wire | 1 |
 | Circle | `occ.addCircle` (r, normal + automatic in-plane axis) | 1 |
 | CircleArc | `occ.addCircleArc` (start, transient midpoint, end; `center=False`) | 1 |
 | Ellipse | `occ.addEllipse` (major/minor radii + oriented local major axis) | 1 |
@@ -526,9 +526,9 @@ Notes:
 - Transforms pass the operand's complete top-dimensional dimtag list to one OCC call, preserving shared topology across multi-entity operands. OCC may replace lower-dimensional boundary tags during a transform, so realization never caches those tags; final entity records are read after all operations.
 - Extrusions filter the OCC result to the target top dimension. `occ.extrude`, `occ.revolve`, and `occ.addPipe` also return caps, lateral faces, and other lower-dimensional entities; these are not tracked as the operation result.
 - After extrusion, the transient source is removed recursively. `ExtrudeAlong` also removes its guide. This cleanup is operation-local: it never deletes other independently realized occurrences or unrelated lower-dimensional shapes.
-- `ExtrudeAlong` passes a transient `addWire` container to `occ.addPipe`. A guide may realize as exactly one smooth curve or as a tangent-continuous `Path`. Lines, circles, ellipses, circular arcs, and revolution-generated arcs are supported as single curves. Multi-curve `Union`/`Polyline` guides, sharp corners, branching, disconnected curves, and unsuitable profile placement are unsupported; OCC may otherwise return partial or degenerate geometry instead of raising. `Path` validates connectivity and tangency before Gmsh, so a valid path is safe to sweep.
+- `ExtrudeAlong` passes a transient `addWire` container to `occ.addPipe`. A guide may realize as exactly one smooth curve or as a tangent-continuous `Path`. Lines, circles, ellipses, circular arcs, and revolution-generated arcs are supported as single curves. Multi-curve `Union`/`Polyline` guides, sharp corners, branching, disconnected curves, and unsuitable profile placement are unsupported; OCC may otherwise return partial or degenerate geometry instead of raising. `Path` validates connectivity and tangency before Gmsh, and realizes consecutive segments through one shared OCC point per joint, so endpoints that only match within the connectivity tolerance still form a connected wire.
 - `CircleArc` realizes through a transient midpoint point, which is removed immediately. This makes major arcs (up to but excluding a full turn) unambiguous.
-- `Path` realizes each segment independently and returns the individual curves; `ExtrudeAlong` assembles them into the transient wire.
+- `Path` realizes its segments through shared joint points and returns the individual curves; `ExtrudeAlong` assembles them into the transient wire.
 - A `Polygon` labels its surface, not its boundary curves.
 - `occ.synchronize()` is still required in Python. The Rust FFI wrapper is dropped, not the Gmsh synchronization call.
 - `fragment` is skipped when there are zero or one live entities; the label map is the identity in that case.
@@ -605,7 +605,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 ## 10. Settings semantics
 
 - `element_size` sets the target mesh size at every model point via `gmsh.model.mesh.setSize` before meshing. `h` must be positive.
-- `order` is `1..5`; applied via `gmsh.option.setNumber("Mesh.ElementOrder", order)`
+- `order` is `1..5` and accepts any integral type (e.g. `np.int64`), stored as a Python `int`; applied via `gmsh.option.setNumber("Mesh.ElementOrder", order)`
   before `generate`, which is given the model dimension. Setting the option before
   generation is required; `gmsh.model.mesh.setOrder` only changes an existing mesh.
 - `optimize=True` calls `optimize("")` for linear meshes and `optimize("HighOrder")`
@@ -649,7 +649,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 | Path | ≥2 `Line`/`CircleArc` segments; consecutive endpoints coincide within `1e-7 * scale`; consecutive tangents align within sine `1e-7`; closed paths also check the closure joint |
 | Circle | Radius > 0; finite nonzero `normal` |
 | Ellipse | `rx > 0`, `ry > 0`; finite nonzero `normal`; explicit `x_axis` finite, nonzero, and perpendicular to `normal` within `1e-12` |
-| Polygon | ≥3 points; all vertices distinct; no repeated final point; consecutive points distinct; non-collinear; planar within `1e-7 * scale` |
+| Polygon | ≥3 points; all vertices distinct; no repeated final point; consecutive points distinct; non-collinear; planar within `1e-7 * scale`; simple (in the polygon plane, non-adjacent edges do not touch and adjacent edges do not fold back, with area tolerance `1e-7 * scale**2`) |
 | Rectangle | `dx > 0`, `dy > 0` |
 | Disk | Radius > 0; finite nonzero `normal` |
 | EllipticalDisk | `rx > 0`, `ry > 0`; finite nonzero `normal`; explicit `x_axis` finite, nonzero, and perpendicular to `normal` within `1e-12` |
@@ -706,13 +706,13 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Type checking: pyright.
 - Tests: pytest.
 - Python: `>=3.12`.
-- Runtime dependencies: `numpy`, `gmsh>=4.0`.
+- Runtime dependencies: `numpy`, `gmsh>=4.12`.
 - Dev dependencies: pytest, ruff, pyright.
 - License: LGPL-3.0-or-later, with Gmsh attribution in the README.
 - CI matrix: Python 3.12–3.15 on Linux, macOS, Windows; Gmsh 4.15.2, with Ruff,
   Pyright, warnings-as-errors tests, and a distribution build/install gate in
   `.github/workflows/ci.yml`.
-- Gmsh policy: requires 4.0+; tested with 4.15.2. New element types require a `shapemesh` update.
+- Gmsh policy: requires 4.12+ (the first release with `occ.addCircleArc(..., center=False)`); tested with 4.15.2 and, in a separate CI job, 4.12.0. New element types require a `shapemesh` update.
 - Version: `0.3.0`.
 
 ## 16. Roadmap (not v1)

@@ -510,3 +510,28 @@ def test_extruded_groups_survive_fragmentation():
     box_entities = set(mesh.physical_group("box", 3).entities)
     assert len(mesh.entities(dim=3)) == 3
     assert len(extruded_entities & box_entities) == 1
+
+
+def test_extrude_along_path_with_joint_gap_inside_tolerance():
+    # The joint gap is below the Path tolerance (1e-7 * scale) but above OCC's
+    # wire tolerance; shared joint points keep the wire connected.
+    first = Line((0, 0, 0), (10, 0, 0))
+    second = Line((10 + 5e-7, 0, 0), (20, 0, 0))
+    profile = Disk((0, 0, 0), 0.5, normal=(1, 0, 0))
+
+    mesh = build(
+        ExtrudeAlong(profile, Path(first, second), label="bar"),
+        MeshSettings(element_size=0.5),
+    )
+
+    assert len(mesh.physical_group("bar", 3).entities) == 1
+
+
+def test_closed_path_realizes_shared_joints():
+    first = CircleArc((0, 0, 0), (1, 0, 0), math.pi)
+    second = CircleArc((0, 0, 0), (-1, 0, 0), math.pi)
+
+    mesh = build(Path(first, second, label="ring"), MeshSettings(element_size=0.2))
+
+    assert len(mesh.entities(0)) == 2
+    assert len(mesh.entities(1)) == 2
