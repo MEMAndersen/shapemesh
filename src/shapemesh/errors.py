@@ -30,6 +30,7 @@ __all__ = [
     "GeometryError",
     "LabelError",
     "MeshFormatError",
+    "ShapeFormatError",
     "ShapeMeshError",
 ]
 
@@ -48,6 +49,10 @@ class LabelError(ShapeMeshError, ValueError):
 
 class MeshFormatError(ShapeMeshError, ValueError):
     """Corrupt or unsupported MSH file."""
+
+
+class ShapeFormatError(ShapeMeshError, ValueError):
+    """Corrupt or unsupported saved shape graph (see `load_shapes`)."""
 
 
 class BuildError(ShapeMeshError, RuntimeError):
