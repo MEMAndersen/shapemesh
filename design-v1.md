@@ -80,6 +80,7 @@ shapemesh/
 │       ├── shapes.py
 │       ├── settings.py
 │       ├── mesh.py        # Mesh + MSH 4.1 reader/writer
+│       ├── embedding.py   # point location and polyline segmentation in host elements
 │       ├── builder.py
 │       └── errors.py
 └── tests/
@@ -397,6 +398,20 @@ class TypeBlockView:
 - First construction is linear in the number of elements and performs one connectivity and, when needed, one element-tag concatenation per type. Cached `blocks_by_type()` calls and their mappings require no further element-block concatenation. Group helpers reuse these cached views; node selection additionally pays for the final uniqueness pass.
 - **Breaking in 0.2.0:** `Mesh.to_numpy`, `NumpyMesh`, and `NumpyElementBlock` are removed without a deprecation shim. `TypeBlockView` and `BlockSlice` replace the useful numerical projection while `Mesh` remains the canonical model.
 
+### 7.5a Embedding in host elements
+
+```python
+segments = segment_polylines(mesh, polylines, hosts=None, tol=1e-9)
+located = locate_points(mesh, points, hosts=None, tol=1e-9)
+```
+
+- Embeds geometry that is not part of the mesh, such as reinforcement bars, into host elements. Pure numpy; no Gmsh session and no file format change. Results are computed on demand and not stored on `Mesh`.
+- `hosts` maps element types to rows of `blocks_by_type()`; the default is every supported element of the highest dimension. Supported hosts: `TRI3/6`, `QUAD4/8/9`, `TET4/10`, `HEX8/20/27`. Hosts are straight-sided: only corner nodes are used.
+- `Segments` lists, per segment, its polyline, piece, piece parameters, end points, and a variable-length host list (`host_offsets`, `host_types`, `host_rows`, `host_xi`). A segment along a shared element boundary lists every element sharing it (`shared`); a part outside every host has no host (`outside`). Zero-length touches of an edge or vertex produce no segment. `PointHosts` is the same for points.
+- Parametric coordinates use the Gmsh reference elements, padded to three components. Simplices are exact; quadrilaterals and hexahedra use a Gauss-Newton inversion of the bilinear or trilinear corner map.
+- Algorithm: host elements become affine sub-simplex constraints (quadrilaterals as two triangles, hexahedra as six tetrahedra around a diagonal, exact for planar faces; triangles add two bounds on the distance from their plane). Elements are binned in a uniform cell grid (cell size half the median element box). Each polyline piece visits only the cells it crosses, in order; an element is tested once per piece (in the first visited cell inside its box), prefiltered by a line-box slab test, and clipped exactly. The tolerance only decides lines parallel to a boundary, so neighbouring elements meet at the same parameter.
+- `benchmarks/embedding.py`: 10,000 diagonal three-point bars in a unit cube of 1,014,082 `TET10` give 2,286,029 segments in about 36 s (meshing takes about 76 s); 36,447 `TET10` take about 7 s. Possible speedups if needed: a compiled kernel (e.g. numba) for the per-pair work, or an R-tree for strongly graded meshes.
+
 ### 7.6 Element types
 
 `ElementType` is a static, hand-curated `IntEnum` listing only the fixed-node element types `shapemesh` supports. It is *not* auto-generated from `getElementProperties`: a mechanical dump would include variable-node types (Polygon 34, Polyhedron 35, `num_nodes == 0`) that cannot fit the fixed-width `(M, k)` connectivity.
@@ -693,6 +708,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Flat-view tests for sparse tags, multiple and empty blocks, slice and tag alignment, read-only cached views, group selections, overlapping groups, and both built and MSH-read meshes. Cache identity and single-block tag sharing guard against repeated or unnecessary concatenation; §7.5 documents the construction and reuse costs.
 - `examples/block_views.py` demonstrates flat element-type views, entity slices, and physical-group element/node row selections.
 - `examples/rebar_hook.py` demonstrates one swept rebar solid combining a straight segment, a 90° circular hook, and a tail.
+- Embedding tests cover diagonal bars in `TRI6` plates and `TET10` cubes, distorted `QUAD4` and sheared `HEX8` grids, bars along interior edges (every element around the edge is a host), along the boundary, out of plane, leaving the hosts, host subsets, many bars and pieces, point location including mesh vertices, back-mapping of parametric coordinates, and input errors.
 - `benchmarks/node_lookup.py` is a manual, non-CI benchmark covering contiguous, unsorted contiguous, mildly sparse, highly sparse, and random-order tags at `1e3`, `1e5`, `1e6`, and `1e7` nodes with scalar and `1`/`1e3`/`1e6`-tag queries. Run the full matrix with `uv run python benchmarks/node_lookup.py` or a small smoke run with `--quick`.
 - Main-thread-only build guard (worker thread without Gmsh raises a clear error); worker-thread builds with Gmsh pre-initialized serialize.
 - Settings validation and `with_` test.
