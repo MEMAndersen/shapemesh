@@ -106,6 +106,7 @@ Examples covering structural workflows and element-node data access live in
 - [`examples/transforms.py`](https://github.com/MEMAndersen/shapemesh/blob/main/examples/transforms.py)
 - [`examples/extrusions.py`](https://github.com/MEMAndersen/shapemesh/blob/main/examples/extrusions.py)
 - [`examples/rebar_hook.py`](https://github.com/MEMAndersen/shapemesh/blob/main/examples/rebar_hook.py)
+- [`examples/embedded_bars.py`](https://github.com/MEMAndersen/shapemesh/blob/main/examples/embedded_bars.py)
 
 ## Documentation
 
