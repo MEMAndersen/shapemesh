@@ -20,6 +20,17 @@
 from __future__ import annotations
 
 from .builder import build
+from .embedding import (
+    PointHost,
+    PointHosts,
+    PointHostTable,
+    Segment,
+    SegmentHost,
+    SegmentHostTable,
+    Segments,
+    locate_points,
+    segment_polylines,
+)
 from .errors import (
     BuildError,
     GeometryError,
@@ -100,11 +111,18 @@ __all__ = [
     "Path",
     "PhysicalGroup",
     "Point",
+    "PointHost",
+    "PointHostTable",
+    "PointHosts",
     "Polygon",
     "Polyline",
     "Rectangle",
     "Revolve",
     "Rotate",
+    "Segment",
+    "SegmentHost",
+    "SegmentHostTable",
+    "Segments",
     "Shape",
     "ShapeMeshError",
     "Sphere",
@@ -114,4 +132,6 @@ __all__ = [
     "Vec3",
     "Vec3Like",
     "build",
+    "locate_points",
+    "segment_polylines",
 ]
