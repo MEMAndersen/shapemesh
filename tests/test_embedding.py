@@ -21,12 +21,15 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from shapemesh import (
     Box,
+    Circle,
     ElementBlock,
     ElementType,
+    Line,
     Mesh,
     MeshMetadata,
     MeshSettings,
     NodeTable,
+    Polyline,
     Rectangle,
     Vec3,
     build,
@@ -316,6 +319,116 @@ def test_a_mesh_vertex_lies_in_every_element_around_it(plate: Mesh):
     vertex = node[np.argmax(counts)]
     hosts = locate_points(plate, plate.nodes.coords[[vertex]])
     assert_array_equal(np.sort(hosts.host_rows), np.flatnonzero((conn == vertex).any(axis=1)))
+
+
+# -- convenience views ---------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def two_parts() -> Mesh:
+    """TRI6 mesh of a 2 x 1 beam next to a 1 x 1 support, both labelled."""
+    return build(
+        [
+            Rectangle(origin=Vec3(0, 0), dx=2.0, dy=1.0, label="beam"),
+            Rectangle(origin=Vec3(2, 0), dx=1.0, dy=1.0, label="support"),
+        ],
+        MeshSettings(0.25, order=2),
+    )
+
+
+def test_hosts_by_group_name_match_the_row_mapping(two_parts: Mesh):
+    bar = np.array([[0.1, 0.5], [2.9, 0.5]])
+    by_name = segment_polylines(two_parts, [bar], hosts="beam")
+    by_rows = segment_polylines(two_parts, [bar], two_parts.element_indices_in_group("beam", 2))
+    assert_array_equal(by_name.host_rows, by_rows.host_rows)
+    assert_allclose(by_name.t, by_rows.t, atol=ATOL)
+    assert by_name.outside[-1]
+    both = segment_polylines(two_parts, [bar], hosts=["beam", "support"])
+    assert not both.outside.any()
+    with pytest.raises(KeyError, match="no physical group"):
+        segment_polylines(two_parts, [bar], hosts="slab")
+
+
+def test_shapes_give_the_same_segments_as_point_arrays(two_parts: Mesh):
+    points = [(0.1, 0.2), (1.0, 0.8), (2.5, 0.4)]
+    shapes = [Line((0.1, 0.5), (2.9, 0.5)), Polyline(points, label="bent")]
+    arrays = [np.array([(0.1, 0.5), (2.9, 0.5)]), np.array(points)]
+    a = segment_polylines(two_parts, shapes)
+    b = segment_polylines(two_parts, arrays)
+    assert_allclose(a.points, b.points, atol=ATOL)
+    assert_array_equal(a.host_rows, b.host_rows)
+    assert a.labels == (None, "bent")
+    assert b.labels == (None, None)
+    with pytest.raises(TypeError, match="Circle"):
+        segment_polylines(two_parts, [Circle((0.5, 0.5), 0.2)])
+
+
+def test_segment_objects_follow_the_flat_arrays(two_parts: Mesh):
+    segments = segment_polylines(two_parts, [Line((0.1, 0.5), (3.5, 0.5))], hosts="beam")
+    views = two_parts.blocks_by_type()
+    assert len(segments) == len(segments.t)
+    for segment in segments:
+        i = segment.index
+        assert_allclose(segment.length, segments.lengths[i], rtol=RTOL)
+        assert segment.outside == segments.outside[i]
+        assert len(segment.hosts) == segments.host_counts[i]
+        for k, host in enumerate(segment.hosts):
+            h = segments.host_offsets[i] + k
+            view = views[host.type]
+            assert host.row == segments.host_rows[h]
+            assert host.tag == view.element_tags[host.row]
+            assert_array_equal(host.connectivity, view.connectivity[host.row])
+            assert host.xi_start.shape == (2,)
+            assert_allclose(host.xi_end, segments.host_xi[h, 1, :2], atol=ATOL)
+    assert segments[-1].outside
+    with pytest.raises(IndexError):
+        segments[len(segments)]
+
+
+def test_of_polyline_by_index_and_label(two_parts: Mesh):
+    bars = [Line((0.1, 0.2), (1.9, 0.2), label="bottom"), Line((0.1, 0.8), (1.9, 0.8))]
+    segments = segment_polylines(two_parts, bars)
+    bottom = segments.of_polyline("bottom")
+    assert [s.index for s in bottom] == list(np.flatnonzero(segments.polyline == 0))
+    assert all(s.label == "bottom" for s in bottom)
+    assert [s.index for s in segments.of_polyline(1)] == list(
+        np.flatnonzero(segments.polyline == 1)
+    )
+    with pytest.raises(KeyError, match="labelled 'top'"):
+        segments.of_polyline("top")
+
+
+def test_by_type_tables_hold_every_host_pair(cube: Mesh):
+    bars = [
+        np.array([[0.1, 0.2, 0.3], [0.9, 0.8, 0.7]]),
+        np.array([[0.5, 0.5, 0.0], [0.5, 0.5, 1.0]]),
+    ]
+    segments = segment_polylines(cube, bars)
+    tables = segments.by_type()
+    assert list(tables) == [ElementType.TET10]
+    table = tables[ElementType.TET10]
+    view = cube.blocks_by_type()[ElementType.TET10]
+    assert_array_equal(table.segment, _segment_of_host(segments))
+    assert_array_equal(table.element_tags, view.element_tags[segments.host_rows])
+    assert table.connectivity.shape == (len(segments.host_rows), 10)
+    assert table.xi.shape == (len(segments.host_rows), 2, 3)
+    assert_allclose(table.points, segments.points[table.segment], atol=ATOL)
+    assert_allclose(table.lengths, segments.lengths[table.segment], rtol=RTOL)
+    with pytest.raises(ValueError, match="read-only"):
+        table.rows[0] = 0
+
+
+def test_point_hosts_objects_and_tables(plate: Mesh):
+    located = locate_points(plate, [(0.5, 0.5), (5.0, 5.0)], hosts="r")
+    assert len(located) == 2
+    inside, outside = list(located)
+    assert len(inside) == 1
+    assert outside == ()
+    assert inside[0].xi.shape == (2,)
+    table = located.by_type()[ElementType.TRI6]
+    assert_array_equal(table.point, [0])
+    assert table.element_tags[0] == inside[0].tag
+    assert_allclose(table.xi[0], inside[0].xi, atol=ATOL)
 
 
 # -- errors --------------------------------------------------------------------

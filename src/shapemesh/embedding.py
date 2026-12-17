@@ -34,19 +34,52 @@ Parametric coordinates follow the Gmsh reference elements: ``(0, 0)``, ``(1, 0)`
 
 Everything is vectorized with numpy. A uniform grid of cells about one element in size
 finds candidate pairs; each polyline piece visits only the cells it actually crosses.
+
+Results come in three views of the same data:
+
+- Objects for reading and scripting: ``segments[i]`` is a `Segment` whose ``hosts`` are
+  `SegmentHost` records with the element tag, its node rows and the parametric coordinates
+  (as many as the element has dimensions). ``located[i]`` gives `PointHost` records.
+- Tables per element type for vectorized code: ``segments.by_type()`` and
+  ``located.by_type()``, like `Mesh.blocks_by_type`.
+- The flat arrays the tables and objects are built from (``host_offsets``, ``host_rows``,
+  and so on), one entry per segment or point and one per host.
+
+Examples:
+    >>> segments = segment_polylines(mesh, [Line((0, 0.1), (4, 0.1))], hosts="beam")
+    >>> for host in segments[0].hosts:
+    ...     print(host.tag, host.xi_start, host.xi_end)
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import numpy as np
 from numpy.typing import ArrayLike
 
 from .mesh import ElementType, Mesh
+from .shapes import Line, Polyline
 
-__all__ = ["PointHosts", "Segments", "locate_points", "segment_polylines"]
+__all__ = [
+    "PointHost",
+    "PointHostTable",
+    "PointHosts",
+    "Segment",
+    "SegmentHost",
+    "SegmentHostTable",
+    "Segments",
+    "locate_points",
+    "segment_polylines",
+]
+
+type Hosts = Mapping[ElementType, ArrayLike | None] | str | Sequence[str]
+"""Host elements: rows per element type, or one or more physical group names."""
+
+type PolylineLike = ArrayLike | Line | Polyline
+"""A polyline: a ``Line``, a ``Polyline``, or a point array of shape ``(n, 3)`` or ``(n, 2)``."""
 
 _FAMILY: dict[ElementType, str] = {
     ElementType.TRI3: "tri",
@@ -97,14 +130,105 @@ _CELL_FACTOR = 0.5  # grid cell size relative to the median element box size
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class SegmentHost:
+    """One host element of a segment.
+
+    Args:
+        type: The host element type.
+        row: Row of the host in ``mesh.blocks_by_type()[type]``.
+        tag: The host element tag.
+        connectivity: The host's zero-based node rows, shape ``(k,)``.
+        xi_start: Parametric coordinates of the segment start in the host, shape ``(dim,)``.
+        xi_end: Parametric coordinates of the segment end in the host, shape ``(dim,)``.
+    """
+
+    type: ElementType
+    row: int
+    tag: int
+    connectivity: np.ndarray
+    xi_start: np.ndarray
+    xi_end: np.ndarray
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Segment:
+    """A straight part of a polyline that lies in one host element, or in several where it
+    runs along a boundary they share.
+
+    Args:
+        index: Position of the segment in its `Segments`.
+        polyline: Index of the input polyline.
+        label: The label of the input shape, or ``None`` (always ``None`` for point arrays).
+        piece: Index of the straight piece within the polyline.
+        t: Piece parameters of the start and end, shape ``(2,)``.
+        start: Start coordinates, shape ``(3,)``.
+        end: End coordinates, shape ``(3,)``.
+        hosts: The host elements; empty outside every host.
+    """
+
+    index: int
+    polyline: int
+    label: str | None
+    piece: int
+    t: np.ndarray
+    start: np.ndarray
+    end: np.ndarray
+    hosts: tuple[SegmentHost, ...]
+
+    @property
+    def length(self) -> float:
+        """The segment length."""
+        return float(np.linalg.norm(self.end - self.start))
+
+    @property
+    def shared(self) -> bool:
+        """Whether the segment runs along a boundary shared by several hosts."""
+        return len(self.hosts) > 1
+
+    @property
+    def outside(self) -> bool:
+        """Whether the segment lies outside every host."""
+        return not self.hosts
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SegmentHostTable:
+    """The (segment, host) pairs whose host has one element type, one row per pair.
+
+    Args:
+        type: The host element type.
+        segment: Index of the segment of each pair, shape ``(n,)``.
+        rows: Row of each host in ``mesh.blocks_by_type()[type]``, shape ``(n,)``.
+        element_tags: Host element tags, shape ``(n,)``.
+        connectivity: Host node rows, shape ``(n, k)``.
+        xi: Parametric coordinates of the segment start and end in the host, shape
+            ``(n, 2, dim)``.
+        points: Segment start and end coordinates, shape ``(n, 2, 3)``.
+        lengths: Segment lengths, shape ``(n,)``.
+    """
+
+    type: ElementType
+    segment: np.ndarray
+    rows: np.ndarray
+    element_tags: np.ndarray
+    connectivity: np.ndarray
+    xi: np.ndarray
+    points: np.ndarray
+    lengths: np.ndarray
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class Segments:
     """Polylines split into segments by host element.
 
-    Segment ``i`` has hosts ``host_offsets[i]:host_offsets[i + 1]``. A segment with no
-    host lies outside every host element; one with several hosts runs along a boundary
-    shared by those elements.
+    Index or iterate for `Segment` objects, call `by_type` for vectorized tables, or use
+    the flat arrays below. Segment ``i`` has hosts ``host_offsets[i]:host_offsets[i + 1]``
+    in the host arrays. A segment with no host lies outside every host element; one with
+    several hosts runs along a boundary shared by those elements.
 
     Args:
+        mesh: The mesh holding the host elements.
+        labels: The label of each input polyline (``None`` for point arrays), shape ``(L,)``.
         polyline: Index of the input polyline of each segment, shape ``(S,)``.
         piece: Index of the straight piece within its polyline, shape ``(S,)``.
         t: Piece parameter of the segment start and end, in ``[0, 1]``, shape ``(S, 2)``.
@@ -112,10 +236,12 @@ class Segments:
         host_offsets: Offsets into the host arrays, shape ``(S + 1,)``.
         host_types: `ElementType` code of each host, shape ``(H,)``.
         host_rows: Row of each host in ``mesh.blocks_by_type()[type]``, shape ``(H,)``.
-        host_xi: Parametric coordinates of the segment start and end in each host, shape
-            ``(H, 2, 3)``.
+        host_xi: Parametric coordinates of the segment start and end in each host, padded
+            with zeros to three components, shape ``(H, 2, 3)``.
     """
 
+    mesh: Mesh
+    labels: tuple[str | None, ...]
     polyline: np.ndarray
     piece: np.ndarray
     t: np.ndarray
@@ -124,6 +250,95 @@ class Segments:
     host_types: np.ndarray
     host_rows: np.ndarray
     host_xi: np.ndarray
+
+    def __len__(self) -> int:
+        """The number of segments."""
+        return len(self.polyline)
+
+    def __getitem__(self, index: int) -> Segment:
+        """Return segment ``index`` as a `Segment`.
+
+        Raises:
+            IndexError: If ``index`` is out of range.
+        """
+        i = _check_index(index, len(self))
+        hosts = tuple(
+            SegmentHost(
+                type=element_type,
+                row=row,
+                tag=tag,
+                connectivity=connectivity,
+                xi_start=xi[0],
+                xi_end=xi[1],
+            )
+            for element_type, row, tag, connectivity, xi in _hosts(
+                self.mesh, self.host_types, self.host_rows, self.host_xi, self.host_offsets, i
+            )
+        )
+        polyline = int(self.polyline[i])
+        return Segment(
+            index=i,
+            polyline=polyline,
+            label=self.labels[polyline],
+            piece=int(self.piece[i]),
+            t=self.t[i],
+            start=self.points[i, 0],
+            end=self.points[i, 1],
+            hosts=hosts,
+        )
+
+    def __iter__(self) -> Iterator[Segment]:
+        """Iterate over the segments in order."""
+        return (self[i] for i in range(len(self)))
+
+    def of_polyline(self, polyline: int | str) -> tuple[Segment, ...]:
+        """Return the segments of one input polyline, in order along it.
+
+        Args:
+            polyline: The polyline's index in the input, or the label of its shape.
+
+        Returns:
+            The polyline's segments.
+
+        Raises:
+            KeyError: If no input polyline has the label, or several do.
+            IndexError: If the index is out of range.
+        """
+        if isinstance(polyline, str):
+            matches = [k for k, label in enumerate(self.labels) if label == polyline]
+            if len(matches) != 1:
+                found = "no" if not matches else f"{len(matches)}"
+                msg = f"{found} input polylines are labelled {polyline!r}"
+                raise KeyError(msg)
+            index = matches[0]
+        else:
+            index = _check_index(polyline, len(self.labels))
+        return tuple(self[int(i)] for i in np.flatnonzero(self.polyline == index))
+
+    def by_type(self) -> Mapping[ElementType, SegmentHostTable]:
+        """Return the (segment, host) pairs grouped by host element type.
+
+        Returns:
+            A read-only mapping with one `SegmentHostTable` per host element type present.
+        """
+        segment = np.repeat(np.arange(len(self), dtype=np.int64), self.host_counts)
+        lengths = self.lengths
+        tables: dict[ElementType, SegmentHostTable] = {}
+        for element_type, pick, rows, tags, connectivity, dim in _by_type(
+            self.mesh, self.host_types, self.host_rows
+        ):
+            seg = segment[pick]
+            tables[element_type] = SegmentHostTable(
+                type=element_type,
+                segment=_frozen(seg),
+                rows=_frozen(rows),
+                element_tags=_frozen(tags),
+                connectivity=_frozen(connectivity),
+                xi=_frozen(self.host_xi[pick, :, :dim].copy()),
+                points=_frozen(self.points[seg].copy()),
+                lengths=_frozen(lengths[seg]),
+            )
+        return MappingProxyType(tables)
 
     @property
     def host_counts(self) -> np.ndarray:
@@ -147,23 +362,111 @@ class Segments:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class PointHost:
+    """One host element of a point.
+
+    Args:
+        type: The host element type.
+        row: Row of the host in ``mesh.blocks_by_type()[type]``.
+        tag: The host element tag.
+        connectivity: The host's zero-based node rows, shape ``(k,)``.
+        xi: Parametric coordinates of the point in the host, shape ``(dim,)``.
+    """
+
+    type: ElementType
+    row: int
+    tag: int
+    connectivity: np.ndarray
+    xi: np.ndarray
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PointHostTable:
+    """The (point, host) pairs whose host has one element type, one row per pair.
+
+    Args:
+        type: The host element type.
+        point: Index of the point of each pair, shape ``(n,)``.
+        rows: Row of each host in ``mesh.blocks_by_type()[type]``, shape ``(n,)``.
+        element_tags: Host element tags, shape ``(n,)``.
+        connectivity: Host node rows, shape ``(n, k)``.
+        xi: Parametric coordinates of the point in the host, shape ``(n, dim)``.
+    """
+
+    type: ElementType
+    point: np.ndarray
+    rows: np.ndarray
+    element_tags: np.ndarray
+    connectivity: np.ndarray
+    xi: np.ndarray
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class PointHosts:
     """Host elements of each point.
 
-    Point ``i`` has hosts ``host_offsets[i]:host_offsets[i + 1]``; none if it lies outside
-    every host, several if it lies on a shared boundary.
+    ``located[i]`` gives the `PointHost` records of point ``i``; `by_type` gives vectorized
+    tables. In the flat arrays, point ``i`` has hosts
+    ``host_offsets[i]:host_offsets[i + 1]``; none if it lies outside every host, several if
+    it lies on a shared boundary.
 
     Args:
+        mesh: The mesh holding the host elements.
         host_offsets: Offsets into the host arrays, shape ``(P + 1,)``.
         host_types: `ElementType` code of each host, shape ``(H,)``.
         host_rows: Row of each host in ``mesh.blocks_by_type()[type]``, shape ``(H,)``.
-        host_xi: Parametric coordinates of the point in each host, shape ``(H, 3)``.
+        host_xi: Parametric coordinates of the point in each host, padded with zeros to
+            three components, shape ``(H, 3)``.
     """
 
+    mesh: Mesh
     host_offsets: np.ndarray
     host_types: np.ndarray
     host_rows: np.ndarray
     host_xi: np.ndarray
+
+    def __len__(self) -> int:
+        """The number of points."""
+        return len(self.host_offsets) - 1
+
+    def __getitem__(self, index: int) -> tuple[PointHost, ...]:
+        """Return the hosts of point ``index``; empty outside every host.
+
+        Raises:
+            IndexError: If ``index`` is out of range.
+        """
+        i = _check_index(index, len(self))
+        return tuple(
+            PointHost(type=element_type, row=row, tag=tag, connectivity=connectivity, xi=xi)
+            for element_type, row, tag, connectivity, xi in _hosts(
+                self.mesh, self.host_types, self.host_rows, self.host_xi, self.host_offsets, i
+            )
+        )
+
+    def __iter__(self) -> Iterator[tuple[PointHost, ...]]:
+        """Iterate over the hosts of each point in order."""
+        return (self[i] for i in range(len(self)))
+
+    def by_type(self) -> Mapping[ElementType, PointHostTable]:
+        """Return the (point, host) pairs grouped by host element type.
+
+        Returns:
+            A read-only mapping with one `PointHostTable` per host element type present.
+        """
+        point = np.repeat(np.arange(len(self), dtype=np.int64), self.host_counts)
+        tables: dict[ElementType, PointHostTable] = {}
+        for element_type, pick, rows, tags, connectivity, dim in _by_type(
+            self.mesh, self.host_types, self.host_rows
+        ):
+            tables[element_type] = PointHostTable(
+                type=element_type,
+                point=_frozen(point[pick]),
+                rows=_frozen(rows),
+                element_tags=_frozen(tags),
+                connectivity=_frozen(connectivity),
+                xi=_frozen(self.host_xi[pick, :dim].copy()),
+            )
+        return MappingProxyType(tables)
 
     @property
     def host_counts(self) -> np.ndarray:
@@ -171,10 +474,57 @@ class PointHosts:
         return np.diff(self.host_offsets)
 
 
+def _check_index(index: int, n: int) -> int:
+    i = int(index)
+    if not -n <= i < n:
+        msg = f"index {index} out of range for {n} items"
+        raise IndexError(msg)
+    return i % n
+
+
+def _hosts(
+    mesh: Mesh,
+    types: np.ndarray,
+    rows: np.ndarray,
+    xi: np.ndarray,
+    offsets: np.ndarray,
+    i: int,
+) -> Iterator[tuple[ElementType, int, int, np.ndarray, np.ndarray]]:
+    """Type, row, tag, node rows and trimmed ``xi`` of the hosts of item ``i``."""
+    views = mesh.blocks_by_type()
+    for h in range(int(offsets[i]), int(offsets[i + 1])):
+        element_type = ElementType(int(types[h]))
+        view = views[element_type]
+        row = int(rows[h])
+        dim = _DIM[_FAMILY[element_type]]
+        tag = int(view.element_tags[row])
+        yield element_type, row, tag, view.connectivity[row], xi[h, ..., :dim]
+
+
+def _by_type(
+    mesh: Mesh, types: np.ndarray, rows: np.ndarray
+) -> Iterator[tuple[ElementType, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]]:
+    """Per host type: host positions, rows, tags, node rows and parametric dimension."""
+    views = mesh.blocks_by_type()
+    for code in np.unique(types):
+        element_type = ElementType(int(code))
+        view = views[element_type]
+        pick = np.flatnonzero(types == code)
+        r = rows[pick]
+        yield (
+            element_type,
+            pick,
+            r,
+            view.element_tags[r],
+            view.connectivity[r],
+            _DIM[_FAMILY[element_type]],
+        )
+
+
 def locate_points(
     mesh: Mesh,
     points: ArrayLike,
-    hosts: Mapping[ElementType, ArrayLike | None] | None = None,
+    hosts: Hosts | None = None,
     *,
     tol: float = 1e-9,
 ) -> PointHosts:
@@ -183,8 +533,9 @@ def locate_points(
     Args:
         mesh: The mesh holding the host elements.
         points: Point coordinates, shape ``(P, 3)`` (or ``(P, 2)`` with ``z = 0``).
-        hosts: Host element rows per element type, as rows of
-            ``mesh.blocks_by_type()[type]``; ``None`` rows mean all elements of that type.
+        hosts: The host elements: a physical group name or a sequence of names (the
+            group's highest dimension), or rows per element type as from
+            `Mesh.element_indices_in_group` (``None`` rows mean all elements of that type).
             Defaults to every supported element of the highest dimension in the mesh.
         tol: Relative tolerance; lengths scale with the typical host element size.
 
@@ -192,7 +543,12 @@ def locate_points(
         The hosts of each point and the point's parametric coordinates in each.
 
     Raises:
+        KeyError: If a host group name is not in the mesh.
         ValueError: If ``points`` has the wrong shape or a host type is not supported.
+
+    Examples:
+        >>> located = locate_points(mesh, [(1.0, 0.5)], hosts="beam")
+        >>> [host.tag for host in located[0]]
     """
     pts = _as_points(points)
     grid = _HostGrid(mesh, hosts, tol)
@@ -213,6 +569,7 @@ def locate_points(
     offsets = np.zeros(len(pts) + 1, dtype=np.int64)
     np.add.at(offsets, hit_point + 1, 1)
     return PointHosts(
+        mesh=mesh,
         host_offsets=_frozen(np.cumsum(offsets)),
         host_types=_frozen(grid.elem_type[hit_elem]),
         host_rows=_frozen(grid.elem_row[hit_elem]),
@@ -222,8 +579,8 @@ def locate_points(
 
 def segment_polylines(
     mesh: Mesh,
-    polylines: Sequence[ArrayLike],
-    hosts: Mapping[ElementType, ArrayLike | None] | None = None,
+    polylines: Sequence[PolylineLike],
+    hosts: Hosts | None = None,
     *,
     tol: float = 1e-9,
 ) -> Segments:
@@ -235,10 +592,12 @@ def segment_polylines(
 
     Args:
         mesh: The mesh holding the host elements.
-        polylines: Polylines as point arrays, each of shape ``(n, 3)`` (or ``(n, 2)``) with
-            ``n >= 2``.
-        hosts: Host element rows per element type, as rows of
-            ``mesh.blocks_by_type()[type]``; ``None`` rows mean all elements of that type.
+        polylines: `Line` and `Polyline` shapes (their labels are kept), or point arrays of
+            shape ``(n, 3)`` (or ``(n, 2)``) with ``n >= 2``. The shapes are not meshed:
+            passing one to `build` as well makes it part of the mesh.
+        hosts: The host elements: a physical group name or a sequence of names (the
+            group's highest dimension), or rows per element type as from
+            `Mesh.element_indices_in_group` (``None`` rows mean all elements of that type).
             Defaults to every supported element of the highest dimension in the mesh.
         tol: Relative tolerance; lengths scale with the typical host element size.
 
@@ -246,10 +605,18 @@ def segment_polylines(
         The segments, in polyline and piece order and ordered along each piece.
 
     Raises:
+        KeyError: If a host group name is not in the mesh.
+        TypeError: If a polyline is a shape other than `Line` or `Polyline`.
         ValueError: If a polyline has fewer than two points, or a host type is not
             supported.
+
+    Examples:
+        >>> bar = Polyline([(0.2, 0.1), (2.0, 0.1), (2.0, 0.9)], label="bar")
+        >>> segments = segment_polylines(mesh, [bar], hosts="beam")
+        >>> [len(s.hosts) for s in segments.of_polyline("bar")]
     """
     grid = _HostGrid(mesh, hosts, tol)
+    labels = tuple(line.label if isinstance(line, (Line, Polyline)) else None for line in polylines)
     p0, p1, owner, piece_no = _pieces(polylines)
     n_pieces = len(p0)
     d = p1 - p0
@@ -285,7 +652,7 @@ def segment_polylines(
     hits = np.concatenate([np.empty((0, 2), dtype=np.int64), *pairs])
     lo = np.concatenate([np.empty(0), *lo_all])
     hi = np.concatenate([np.empty(0), *hi_all])
-    return _assemble(grid, hits, lo, hi, p0, d, owner, piece_no, t_tol, n_pieces)
+    return _assemble(grid, hits, lo, hi, p0, d, owner, piece_no, t_tol, n_pieces, labels)
 
 
 def _assemble(
@@ -299,6 +666,7 @@ def _assemble(
     piece_no: np.ndarray,
     t_tol: np.ndarray,
     n_pieces: int,
+    labels: tuple[str | None, ...],
 ) -> Segments:
     hit_piece, hit_elem = hits[:, 0], hits[:, 1]
     # Breakpoints: piece ends and every interval end, merged within the tolerance.
@@ -339,6 +707,8 @@ def _assemble(
         axis=1,
     )
     return Segments(
+        mesh=grid.mesh,
+        labels=labels,
         polyline=_frozen(owner[seg_piece]),
         piece=_frozen(piece_no[seg_piece]),
         t=_frozen(np.stack([t0, t1], axis=1)),
@@ -353,11 +723,14 @@ def _assemble(
 class _HostGrid:
     """Host elements as affine sub-simplex constraints, binned in a uniform cell grid."""
 
-    def __init__(
-        self, mesh: Mesh, hosts: Mapping[ElementType, ArrayLike | None] | None, tol: float
-    ) -> None:
+    def __init__(self, mesh: Mesh, hosts: Hosts | None, tol: float) -> None:
+        self.mesh = mesh
         views = mesh.blocks_by_type()
         coords = np.asarray(mesh.nodes.coords, dtype=float)
+        if isinstance(hosts, str):
+            hosts = _group_hosts(mesh, [hosts])
+        elif isinstance(hosts, Sequence):
+            hosts = _group_hosts(mesh, list(hosts))
         if hosts is None:
             present = [t for t in views if t in _FAMILY and len(views[t].element_tags)]
             top = max((_DIM[_FAMILY[t]] for t in present), default=0)
@@ -646,15 +1019,44 @@ def _line_hits_box(p0: np.ndarray, d: np.ndarray, lo: np.ndarray, hi: np.ndarray
     return enter <= leave
 
 
+def _group_hosts(mesh: Mesh, names: list[str]) -> dict[ElementType, np.ndarray]:
+    """Rows per element type of the named groups, each at the group's highest dimension."""
+    selected: dict[ElementType, list[np.ndarray]] = {}
+    for name in names:
+        groups = mesh.physical_groups_named(name)
+        if not groups:
+            msg = f"no physical group named {name!r}"
+            raise KeyError(msg)
+        dim = max(g.dim for g in groups)
+        for element_type, rows in mesh.element_indices_in_group(name, dim).items():
+            if element_type in _FAMILY:
+                selected.setdefault(element_type, []).append(np.asarray(rows, np.int64))
+    return {t: np.unique(np.concatenate(r)) for t, r in selected.items()}
+
+
+def _polyline_points(line: PolylineLike, i: int) -> ArrayLike:
+    if isinstance(line, Line):
+        return [(p.x, p.y, p.z) for p in (line.start, line.end)]
+    if isinstance(line, Polyline):
+        return [(p.x, p.y, p.z) for p in line.points]
+    if hasattr(line, "dimension") and hasattr(line, "label"):
+        msg = (
+            f"polyline {i} is a {type(line).__name__}; use a Line, a Polyline or a point "
+            "array (discretise curves first)"
+        )
+        raise TypeError(msg)
+    return line
+
+
 def _pieces(
-    polylines: Sequence[ArrayLike],
+    polylines: Sequence[PolylineLike],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     starts: list[np.ndarray] = []
     ends: list[np.ndarray] = []
     owners: list[np.ndarray] = []
     numbers: list[np.ndarray] = []
     for i, line in enumerate(polylines):
-        pts = _as_points(line)
+        pts = _as_points(_polyline_points(line, i))
         if len(pts) < 2:
             msg = f"polyline {i} needs at least two points, got {len(pts)}"
             raise ValueError(msg)

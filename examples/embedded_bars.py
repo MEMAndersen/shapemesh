@@ -3,11 +3,11 @@
 
 """Embed reinforcement bars and monitoring points in a mesh they are not part of.
 
-The bars are not meshed: `segment_polylines` splits each one into segments that lie in
-one host element each, and `locate_points` finds the elements holding single points.
-Every result gives host elements as rows of ``mesh.blocks_by_type()[type]`` and the
-parametric coordinates of the segment ends (or point) in each host, ready for
-evaluating the host's shape functions.
+The bars are ordinary `Line` and `Polyline` shapes, but they are not passed to `build`, so
+they are not meshed. `segment_polylines` splits each bar into segments that each lie in
+one host element, and `locate_points` finds the elements holding single points. The
+results can be read three ways: as objects (``segments[i]``), as tables per element type
+(``segments.by_type()``), or as the flat arrays both are built from.
 """
 
 import numpy as np
@@ -17,87 +17,79 @@ from shapemesh import (
     ElementType,
     Line,
     MeshSettings,
+    Polyline,
     Rectangle,
     build,
     locate_points,
     segment_polylines,
 )
 
-# A 4 x 1 concrete beam next to a support block. The line at y = 0.1 is meshed into
-# the beam, so element edges run along it; a bar placed on it lies on shared edges.
+# A 4 x 1 concrete beam next to a support block. The line at y = 0.1 is meshed into the
+# beam, so element edges run along it; a bar placed on it lies on shared edges.
 beam = Rectangle(origin=(0, 0), dx=4, dy=1, label="beam")
 support = Rectangle(origin=(4, 0), dx=1, dy=1, label="support")
 cover_line = Line((0, 0.1), (4, 0.1))
 mesh = build([beam, support, cover_line], MeshSettings(element_size=0.25, order=2))
 
+# The bars: not part of the mesh. Labels name them in the results.
 bars = [
-    np.array([(0.05, 0.1), (3.95, 0.1)]),  # bottom bar, on the meshed cover line
-    np.array([(0.2, 0.9), (2.0, 0.6), (3.8, 0.9)]),  # bent bar, two straight pieces
-    np.array([(3.0, 0.5), (5.5, 0.5)]),  # runs out of the beam
+    Line((0.05, 0.1), (3.95, 0.1), label="bottom"),  # on the meshed cover line
+    Polyline([(0.2, 0.9), (2.0, 0.6), (3.8, 0.9)], label="bent"),  # two straight pieces
+    Line((3.0, 0.5), (5.5, 0.5), label="long"),  # runs out of the beam
 ]
 
-# Only the beam hosts the bars: pass its element rows per type. Elements of the support
-# are then treated like empty space.
-hosts = mesh.element_indices_in_group("beam", dim=2)
-segments = segment_polylines(mesh, bars, hosts=hosts)
+# Only the beam hosts the bars; the support is treated like empty space.
+segments = segment_polylines(mesh, bars, hosts="beam")
 
-print(f"{len(bars)} bars give {len(segments.t)} segments")
-for i in range(len(bars)):
-    mine = segments.polyline == i
+print(f"{len(bars)} bars give {len(segments)} segments")
+for bar in bars:
+    mine = segments.of_polyline(str(bar.label))
     print(
-        f"bar {i}: {mine.sum()} segments, length {segments.lengths[mine].sum():.3f}, "
-        f"{segments.shared[mine].sum()} on shared edges, "
-        f"{segments.outside[mine].sum()} outside the beam"
+        f"{bar.label}: {len(mine)} segments, length {sum(s.length for s in mine):.3f}, "
+        f"{sum(s.shared for s in mine)} on shared edges, "
+        f"{sum(s.outside for s in mine)} outside the beam"
     )
 
-# One segment in detail. Segment i has hosts host_offsets[i]:host_offsets[i + 1].
-views = mesh.blocks_by_type()
-i = int(np.flatnonzero(segments.shared)[0])
-print(f"\nsegment {i} of bar {segments.polyline[i]}, piece {segments.piece[i]}")
-print(f"  from {segments.points[i, 0, :2]} to {segments.points[i, 1, :2]}")
-for h in range(segments.host_offsets[i], segments.host_offsets[i + 1]):
-    view = views[ElementType(segments.host_types[h])]
-    row = segments.host_rows[h]
-    xi_start, xi_end = segments.host_xi[h, :, :2]
-    print(f"  host element tag {view.element_tags[row]} ({view.type.name}),")
-    print(f"    xi from {xi_start.round(3)} to {xi_end.round(3)}")
+# Objects: one segment and its hosts. A segment on a shared edge has two hosts here (more
+# around an edge in 3D); xi are the parametric coordinates of its ends in each host.
+segment = segments.of_polyline("bottom")[0]
+print(f"\nfirst segment of {segment.label!r}: {segment.start[:2]} to {segment.end[:2]}")
+for host in segment.hosts:
+    print(f"  element {host.tag} ({host.type.name}), nodes {host.connectivity}")
+    print(f"    xi from {host.xi_start.round(3)} to {host.xi_end.round(3)}")
 
-# Check: the corner map of each host takes xi back to the segment ends. For triangles
+# Tables: every (segment, host) pair of one element type, for vectorized code. Check that
+# the triangle corner map takes xi back to the segment ends:
 # x = x0 + xi (x1 - x0) + eta (x2 - x0).
-coords = mesh.nodes.coords
-tri6 = views[ElementType.TRI6]
-inside = ~segments.outside
-host_seg = np.repeat(np.arange(len(segments.t)), segments.host_counts)
-corners = coords[tri6.connectivity[segments.host_rows, :3]]  # (H, 3, 3)
+table = segments.by_type()[ElementType.TRI6]
+corners = mesh.nodes.coords[table.connectivity[:, :3]]  # (n, 3, 3)
 edges = corners[:, 1:] - corners[:, :1]
-back = corners[:, None, 0] + np.einsum("hed,hdx->hex", segments.host_xi[:, :, :2], edges)
-error = np.abs(back - segments.points[host_seg]).max()
-print(f"\n{inside.sum()} hosted segments, largest map-back error {error:.1e}")
+back = corners[:, None, 0] + np.einsum("ned,ndx->nex", table.xi, edges)
+error = np.abs(back - table.points).max()
+print(f"\n{len(table.segment)} (segment, host) pairs, largest map-back error {error:.1e}")
 
 # Monitoring points: one inside an element, one on the beam vertex nearest (2, 0.5), which
 # lies in every element around it, and one off the beam.
-beam_nodes = np.unique(tri6.connectivity[hosts[ElementType.TRI6], :3])
+coords = mesh.nodes.coords
+beam_nodes = np.unique(table.connectivity[:, :3])
 vertex = beam_nodes[np.argmin(np.linalg.norm(coords[beam_nodes] - (2.0, 0.5, 0.0), axis=1))]
-points = np.array([(1.03, 0.47, 0.0), coords[vertex], (6.0, 0.5, 0.0)])
-located = locate_points(mesh, points, hosts=hosts)
-for p, n in zip(points, located.host_counts, strict=True):
-    print(f"point {p[:2]} lies in {n} beam element(s)")
+points = [(1.03, 0.47), tuple(coords[vertex, :2]), (6.0, 0.5)]
+located = locate_points(mesh, points, hosts="beam")
+for point, hosts in zip(points, located, strict=True):
+    print(f"point {np.round(point, 3)} lies in beam elements {[h.tag for h in hosts]}")
 
 # The same calls work in 3D.
 block = build(Box(origin=(0, 0, 0), dx=1, dy=1, dz=1, label="block"), MeshSettings(0.25))
-diagonal = segment_polylines(block, [np.array([(0.1, 0.2, 0.3), (0.9, 0.8, 0.7)])])
+diagonal = segment_polylines(block, [Line((0.1, 0.2, 0.3), (0.9, 0.8, 0.7))])
 print(
-    f"\n3D: the diagonal bar splits into {len(diagonal.t)} segments, "
+    f"\n3D: the diagonal bar splits into {len(diagonal)} segments, "
     f"length {diagonal.lengths.sum():.4f} (exact {np.linalg.norm((0.8, 0.6, 0.4)):.4f})"
 )
 
 # A bar along a mesh edge lists every tetrahedron around that edge as a host.
 tets = block.blocks_by_type()[ElementType.TET4].connectivity
 pairs = tets[:, [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]].reshape(-1, 2)
-edges, counts = np.unique(np.sort(pairs, axis=1), axis=0, return_counts=True)
-edge = edges[np.argmax(counts)]
-along = segment_polylines(block, [block.nodes.coords[edge]])
-print(
-    f"a bar along a mesh edge shared by {counts.max()} tetrahedra: "
-    f"{len(along.t)} segment with {along.host_counts[0]} hosts"
-)
+edge_nodes, counts = np.unique(np.sort(pairs, axis=1), axis=0, return_counts=True)
+a, b = block.nodes.coords[edge_nodes[np.argmax(counts)]]
+along = segment_polylines(block, [Line(tuple(a), tuple(b))])
+print(f"a bar along a mesh edge has {len(along[0].hosts)} hosts")
