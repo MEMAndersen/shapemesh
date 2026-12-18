@@ -2,9 +2,21 @@
 
 ## [0.4.0] - 2026-12-18
 
+### Changed
+
+- **Breaking:** Require Gmsh 4.12 or later, the first version with the arc API that `Path` sweeps use ([`#12`](https://github.com/MEMAndersen/shapemesh/pull/12)) (Mads Kruse)
+- **Breaking:** Make `NodeTable` and `ElementBlock` keep their own read-only copies of the given arrays and raise `ValueError` on malformed arrays ([`#12`](https://github.com/MEMAndersen/shapemesh/pull/12)) (Mads Kruse)
+
 ### Added
 
 - Add `shapemesh.embedding` with `segment_polylines()` and `locate_points()` to embed bars and points in host elements, giving per-segment host elements and parametric coordinates ([`#13`](https://github.com/MEMAndersen/shapemesh/pull/13)) (Mads Kruse)
+
+### Fixed
+
+- Fix self-intersecting `Polygon` boundaries being accepted, which could hang the build ([`#12`](https://github.com/MEMAndersen/shapemesh/pull/12)) (Mads Kruse)
+- Fix `ExtrudeAlong` failing on a valid `Path` whose segment joints differ within the tolerance ([`#12`](https://github.com/MEMAndersen/shapemesh/pull/12)) (Mads Kruse)
+- Fix `BuildError.log` missing most of the Gmsh log, and the label-stripping warning pointing into shapemesh instead of the caller ([`#12`](https://github.com/MEMAndersen/shapemesh/pull/12)) (Mads Kruse)
+- Fix a build in an existing Gmsh session leaving another model current, and `MeshSettings` rejecting NumPy integer orders ([`#12`](https://github.com/MEMAndersen/shapemesh/pull/12)) (Mads Kruse)
 
 ## [0.3.0] - 2026-11-10
 
