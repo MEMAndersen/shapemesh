@@ -68,7 +68,7 @@ jobs:
           name: distributions
           path: dist/
 
-      - name: Create the release from the changelog entry
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -85,8 +85,13 @@ jobs:
             echo "::error::CHANGELOG.md has no entry for ${version}"
             exit 1
           fi
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "shapemesh ${version}" \
-            --notes-file notes.md \
-            --verify-tag
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release ${TAG} already exists; attaching the distributions and keeping its notes."
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "shapemesh ${version}" \
+              --notes-file notes.md \
+              --verify-tag
+          fi
