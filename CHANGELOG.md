@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0] - 2026-12-18
+
+### Added
+
+- Add `shapemesh.embedding` with `segment_polylines()` and `locate_points()` to embed bars and points in host elements, giving per-segment host elements and parametric coordinates ([`#13`](https://github.com/MEMAndersen/shapemesh/pull/13)) (Mads Kruse)
+
 ## [0.3.0] - 2026-11-10
 
 ### Added
@@ -33,6 +39,7 @@ _First release._
 - Add 1D, 2D, and 3D examples and documentation for labels, threading, and the Gmsh version policy ([`cde6dc0`](https://github.com/MEMAndersen/shapemesh/commit/cde6dc0), [`413dc02`](https://github.com/MEMAndersen/shapemesh/commit/413dc02)) (Mads Kruse)
 - Support Python 3.12 through 3.15 on Linux, macOS, and Windows with Gmsh 4.0 or later ([`4f941e1`](https://github.com/MEMAndersen/shapemesh/commit/4f941e1), [`b605815`](https://github.com/MEMAndersen/shapemesh/commit/b605815)) (Mads Kruse)
 
+[0.4.0]: https://github.com/MEMAndersen/shapemesh/releases/tag/v0.4.0
 [0.3.0]: https://github.com/MEMAndersen/shapemesh/releases/tag/v0.3.0
 [0.2.0]: https://github.com/MEMAndersen/shapemesh/releases/tag/v0.2.0
 [0.1.0]: https://github.com/MEMAndersen/shapemesh/releases/tag/v0.1.0
