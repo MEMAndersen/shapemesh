@@ -55,7 +55,8 @@ uv pip install --python $python $wheel
 
 ### 3. Tag and publish
 
-Publishing is automated. Pushing a `vX.Y.Z` tag runs the CI workflow
+Publishing is automated. Pushing a `vX.Y.Z` tag runs the release workflow
+(`.github/workflows/release.yml`), which first runs the full CI workflow
 (`.github/workflows/ci.yml`) on the tagged commit. When every lint, test, and
 packaging job passes, the `publish` job uploads the wheel and sdist that the
 `package` job built and verified to PyPI through trusted publishing, and the
@@ -70,7 +71,7 @@ git tag -a vX.Y.Z -m "shapemesh X.Y.Z"
 git push origin vX.Y.Z
 ```
 
-- [ ] Watch the tag's CI run. The `publish` job checks that the tag matches the
+- [ ] Watch the tag's Release run. The `publish` job checks that the tag matches the
       built version and waits for approval if the `pypi` environment has
       required reviewers. If a job is cancelled (for example, no macOS runner
       was free), re-run the failed jobs; publishing continues once all pass.
@@ -80,7 +81,7 @@ git push origin vX.Y.Z
 
 One-time setup, already done once it works: on PyPI, add a trusted publisher
 for the `shapemesh` project with owner `MEMAndersen`, repository `shapemesh`,
-workflow `ci.yml`, and environment `pypi`; on GitHub, create the `pypi`
+workflow `release.yml`, and environment `pypi`; on GitHub, create the `pypi`
 environment under Settings > Environments, optionally with a required
 reviewer and a `v*` tag rule.
 
