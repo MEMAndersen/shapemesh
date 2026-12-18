@@ -122,8 +122,9 @@ class MeshSettings:
                 "element_size",
                 _positive_float(self.element_size, "element_size"),
             )
-        if isinstance(self.order, bool) or not isinstance(self.order, int):
+        if isinstance(self.order, bool) or not isinstance(self.order, numbers.Integral):
             raise ValueError(f"order must be an int in 1..5, got {type(self.order).__name__}")
+        object.__setattr__(self, "order", int(self.order))
         if not 1 <= self.order <= 5:
             raise ValueError(f"order must be in 1..5, got {self.order}")
         if not isinstance(self.optimize, bool):

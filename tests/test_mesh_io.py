@@ -254,13 +254,9 @@ def test_writer_rejects_unknown_element_type(tmp_path):
     ],
     ids=["tag-count", "node-count"],
 )
-def test_writer_rejects_inconsistent_connectivity(tmp_path, tags, connectivity):
-    base = _read_minimal_mesh(tmp_path)
-    block = ElementBlock(2, 1, ElementType.TRI3, tags, connectivity)
-    mesh = Mesh(base.nodes, (block,), base.entities(), (), base.metadata)
-
+def test_element_block_rejects_inconsistent_connectivity(tags, connectivity):
     with pytest.raises(ValueError, match="connectivity"):
-        mesh.write_msh(tmp_path / "out.msh")
+        ElementBlock(2, 1, ElementType.TRI3, tags, connectivity)
 
 
 def test_blocks_by_type(tmp_path):

@@ -17,6 +17,7 @@
 
 from fractions import Fraction
 
+import numpy as np
 import pytest
 
 from shapemesh import Algorithm2D, Algorithm3D, MeshSettings
@@ -53,6 +54,9 @@ def test_element_size_validates_converted_float(value):
 
 def test_order_validation():
     assert MeshSettings(order=5).order == 5
+    numpy_order = MeshSettings(order=np.int64(2)).order
+    assert numpy_order == 2
+    assert type(numpy_order) is int
     for bad in (0, 6, 2.5, True, "3"):
         with pytest.raises(ValueError):
             MeshSettings(order=bad)
