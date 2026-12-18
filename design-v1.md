@@ -732,7 +732,8 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - License: LGPL-3.0-or-later, with Gmsh attribution in the README.
 - CI matrix: Python 3.12–3.15 on Linux, macOS, Windows; Gmsh 4.15.2, with Ruff,
   Pyright, warnings-as-errors tests, and a distribution build/install gate in
-  `.github/workflows/ci.yml`.
+  `.github/workflows/ci.yml`. A `vX.Y.Z` tag publishes the verified
+  distributions to PyPI through trusted publishing and creates the GitHub release.
 - Gmsh policy: requires 4.12+ (the first release with `occ.addCircleArc(..., center=False)`); tested with 4.15.2 and, in a separate CI job, 4.12.0. New element types require a `shapemesh` update.
 - Version: `0.4.0`.
 
