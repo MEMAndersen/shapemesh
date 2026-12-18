@@ -79,7 +79,7 @@ from .shapes import (
 )
 
 # Hatchling reads this value; keep it as the single source of truth.
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Algorithm2D",

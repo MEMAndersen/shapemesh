@@ -53,41 +53,43 @@ uv pip install --python $python $wheel
 & $python "$repo\scripts\release_smoke.py" --expect-version X.Y.Z
 ```
 
-### 3. Tag
+### 3. Tag and publish
 
-- [ ] Commit any final changes and confirm CI is green on the exact commit that
-      produced the artifacts.
-- [ ] Create an annotated tag on that commit:
+Publishing is automated. Pushing a `vX.Y.Z` tag runs the release workflow
+(`.github/workflows/release.yml`), which first runs the full CI workflow
+(`.github/workflows/ci.yml`) on the tagged commit. When every lint, test, and
+packaging job passes, the `publish` job uploads the wheel and sdist that the
+`package` job built and verified to PyPI through trusted publishing, and the
+`github-release` job creates the GitHub release with the `CHANGELOG.md` entry
+as its notes and the distributions attached. No API token is needed.
+
+- [ ] Merge the release PR and confirm CI is green on the merge commit.
+- [ ] Create an annotated tag on that commit and push it:
 
 ```text
 git tag -a vX.Y.Z -m "shapemesh X.Y.Z"
 git push origin vX.Y.Z
 ```
 
-- [ ] Do not add commits or rebuild after tagging without repeating the build
-      and verification step.
+- [ ] Watch the tag's Release run. The `publish` job checks that the tag matches the
+      built version and waits for approval if the `pypi` environment has
+      required reviewers. If a job is cancelled (for example, no macOS runner
+      was free), re-run the failed jobs; publishing continues once all pass.
+- [ ] Do not add commits or move the tag after it is pushed. A tag that has
+      been published to PyPI cannot be reused; fix forward with a new version.
+- [ ] Verify the version, files, and metadata on PyPI, and the GitHub release.
 
-### 4. Publish
+One-time setup, already done once it works: on PyPI, add a trusted publisher
+for the `shapemesh` project with owner `MEMAndersen`, repository `shapemesh`,
+workflow `release.yml`, and environment `pypi`; on GitHub, create the `pypi`
+environment under Settings > Environments, optionally with a required
+reviewer and a `v*` tag rule.
 
-- [ ] Optional but recommended for a first release: publish to TestPyPI and
-      install from there in a clean environment. When installing from TestPyPI, add PyPI as an extra index so dependencies
-      resolve normally.
+### 4. Manual fallback
 
-```text
-uv publish --publish-url https://test.pypi.org/legacy/ dist/*.whl dist/*.tar.gz
-```
-
-      
-
-- [ ] Set `UV_PUBLISH_TOKEN` in the environment, then publish to PyPI:
-
-```text
-uv publish dist/*.whl dist/*.tar.gz
-```
-
-- [ ] Verify the version, files, metadata, and hashes on PyPI.
-- [ ] Create a GitHub release from the pushed tag and use the `CHANGELOG.md`
-      entry as the release notes.
+Only if the workflow cannot be used: build and verify locally as in step 2, set
+`UV_PUBLISH_TOKEN`, run `uv publish dist/*.whl dist/*.tar.gz`, and create the
+GitHub release from the tag with the `CHANGELOG.md` entry as the release notes.
 
 ### 5. Finish
 
