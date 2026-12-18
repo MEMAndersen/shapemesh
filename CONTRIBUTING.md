@@ -61,7 +61,9 @@ Publishing is automated. Pushing a `vX.Y.Z` tag runs the release workflow
 packaging job passes, the `publish` job uploads the wheel and sdist that the
 `package` job built and verified to PyPI through trusted publishing, and the
 `github-release` job creates the GitHub release with the `CHANGELOG.md` entry
-as its notes and the distributions attached. No API token is needed.
+as its notes and the distributions attached. If a release for the tag already
+exists, for example one drafted in the GitHub UI, the job keeps its notes and
+only attaches the distributions. No API token is needed.
 
 - [ ] Merge the release PR and confirm CI is green on the merge commit.
 - [ ] Create an annotated tag on that commit and push it:
