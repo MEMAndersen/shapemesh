@@ -54,7 +54,10 @@ class BuildError(ShapeMeshError, RuntimeError):
     """A Gmsh call failed during a build.
 
     Attributes:
-        log: The last Gmsh log text, captured before Gmsh was finalized.
+        log: The Gmsh log text, captured before Gmsh was finalized. When
+            shapemesh initialized Gmsh this is every message of the build plus
+            the last error; in a caller-owned session it is whatever the
+            caller's Gmsh logger recorded plus the last error.
     """
 
     def __init__(self, message: str, log: str = "") -> None:

@@ -252,3 +252,40 @@ def test_node_arrays_freeze_at_construction():
     for array in (nodes.tags, nodes.coords, nodes.entity_dim, nodes.entity_tag):
         assert array is not None
         assert not array.flags.writeable
+
+
+def test_node_table_does_not_freeze_caller_arrays():
+    tags = np.array([1, 2])
+    coords = np.zeros((2, 3))
+    NodeTable(tags, coords)
+
+    assert tags.flags.writeable
+    assert coords.flags.writeable
+
+
+def test_node_table_is_isolated_from_view_base():
+    base = np.zeros((2, 3))
+    nodes = NodeTable(np.array([1, 2]), base[:])
+    base[0, 0] = 9.0
+
+    assert nodes.coords[0, 0] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("tags", "coords", "match"),
+    [
+        (np.array([1, 2]), np.zeros((5, 3)), "coords"),
+        (np.array([[1, 2]]), np.zeros((2, 3)), "one-dimensional"),
+        (np.array([1.0, 2.0]), np.zeros((2, 3)), "integers"),
+        (np.array([1, 2]), np.zeros((2, 2)), "coords"),
+    ],
+    ids=["row-count", "tags-2d", "float-tags", "coords-2-columns"],
+)
+def test_node_table_validates_shapes(tags, coords, match):
+    with pytest.raises(ValueError, match=match):
+        NodeTable(tags, coords)
+
+
+def test_node_table_validates_classification_shape():
+    with pytest.raises(ValueError, match="entity_dim"):
+        NodeTable(np.array([1, 2]), np.zeros((2, 3)), np.array([0]))

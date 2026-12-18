@@ -38,7 +38,7 @@ belonging to each labelled shape.
 - **MSH 4.1 ASCII I/O:** read and write entity-classified meshes, with or
   without Gmsh running.
 - **Typed public API:** NumPy-based data model, PEP 561 `py.typed` marker, and
-  strict Python ≥3.12 typing.
+  fully annotated for Python ≥3.12.
 
 ## Install
 
@@ -46,7 +46,7 @@ belonging to each labelled shape.
 pip install shapemesh
 ```
 
-Gmsh (≥4.0) is installed automatically as a runtime dependency. shapemesh is
+Gmsh (≥4.12) is installed automatically as a runtime dependency. shapemesh is
 tested against Gmsh 4.15.2.
 
 ## Quick start

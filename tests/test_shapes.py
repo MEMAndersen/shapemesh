@@ -120,6 +120,12 @@ def test_label_is_stripped():
     assert p.label == "wall"
 
 
+def test_label_strip_warning_points_at_caller():
+    with pytest.warns(UserWarning) as caught:
+        Box((0, 0, 0), 1, 1, 1, label=" wall ")
+    assert caught[0].filename == __file__
+
+
 def test_already_stripped_label_does_not_warn():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -191,6 +197,26 @@ def test_polygon_validation():
         Polygon([(0, 0, 0), (1, 0, 0), (2, 0, 0)])  # collinear
     with pytest.raises(GeometryError):
         Polygon([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])  # not coplanar
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [(0, 0), (1, 1), (1, 0), (0, 1)],  # bowtie
+        [(0, 0), (2, 0), (1, 0), (1, 1)],  # edge folds back onto the previous edge
+        [(0, 0), (4, 0), (4, 4), (2, 0), (0, 4)],  # vertex touches a non-adjacent edge
+        [(0, 0, 0), (1, 1, 1), (1, 0, 1), (0, 1, 0)],  # bowtie in a tilted plane
+    ],
+    ids=["bowtie", "fold-back", "touching-vertex", "tilted-bowtie"],
+)
+def test_polygon_rejects_self_intersection(points):
+    with pytest.raises(GeometryError, match="self-intersecting"):
+        Polygon(points)
+
+
+def test_polygon_accepts_concave_simple_boundary():
+    l_shape = Polygon([(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)])
+    assert l_shape.dimension == 2
 
 
 def test_polygon_rejects_repeated_nonconsecutive_vertices():
