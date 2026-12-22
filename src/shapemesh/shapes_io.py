@@ -17,11 +17,11 @@
 
 """JSON save and load for shape graphs and mesh settings.
 
-A shape graph is stored as a flat, ordered node table. Each node is one shape
-with a ``"type"`` discriminator (the class name) and its dataclass fields.
+A shape graph is stored as a flat table of nodes keyed by id. Each node is one
+shape with a ``"type"`` discriminator (the class name) and its dataclass fields.
 Child shapes (``operand``, ``guide``, ``operands``, ``segments``) are stored as
-integer references to earlier nodes, so every reference points backwards and
-the table is acyclic by construction. Equal subshapes are stored once.
+the ids of their nodes, so adding or removing a node leaves every other
+reference valid. Equal subshapes are stored once.
 
 Loading calls each shape's constructor, so a loaded graph passes the same
 validation as one built in code. See ``docs/serialization.md`` for the format.
@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path as FsPath
 from typing import Any
 
@@ -113,6 +115,9 @@ _SHAPE_TYPES: dict[str, type[Shape]] = {
 _REF_FIELDS = frozenset({"operand", "guide"})
 _REF_SEQUENCE_FIELDS = frozenset({"operands", "segments"})
 
+# Ids are plain words, so they can be used in paths such as JSON Pointers unescaped.
+_NODE_ID = re.compile(r"[A-Za-z0-9_-]+")
+
 _SETTINGS_FIELDS = frozenset(f.name for f in dataclasses.fields(MeshSettings))
 
 
@@ -131,7 +136,8 @@ def shapes_to_dict(
     Returns:
         A dict of plain ``str``/``int``/``float``/``bool``/``None``/``list``/``dict``
         values with the keys ``format``, ``format_version``, ``nodes``,
-        ``roots`` and, when ``settings`` is given, ``settings``.
+        ``roots`` and, when ``settings`` is given, ``settings``. ``nodes`` maps
+        the ids ``"n1"``, ``"n2"``, ... to shapes, children before parents.
 
     Raises:
         GeometryError: If ``shapes`` contains a non-shape.
@@ -154,22 +160,22 @@ class _Encoder:
     """Post-order node table builder with value-based deduplication."""
 
     def __init__(self) -> None:
-        self.nodes: list[dict[str, Any]] = []
-        self._index: dict[Shape, int] = {}
+        self.nodes: dict[str, dict[str, Any]] = {}
+        self._ids: dict[Shape, str] = {}
 
-    def ref(self, shape: object) -> int:
+    def ref(self, shape: object) -> str:
         if not isinstance(shape, Shape) or type(shape).__name__ not in _SHAPE_TYPES:
             raise GeometryError(f"cannot save {type(shape).__name__}; expected a shapemesh shape")
-        existing = self._index.get(shape)
+        existing = self._ids.get(shape)
         if existing is not None:
             return existing
         node: dict[str, Any] = {"type": type(shape).__name__}
         for field in dataclasses.fields(shape):
             node[field.name] = self._value(getattr(shape, field.name))
-        index = len(self.nodes)
-        self.nodes.append(node)
-        self._index[shape] = index
-        return index
+        node_id = f"n{len(self.nodes) + 1}"
+        self.nodes[node_id] = node
+        self._ids[shape] = node_id
+        return node_id
 
     def _value(self, value: object) -> Any:
         if isinstance(value, Shape):
@@ -207,8 +213,9 @@ def shapes_from_dict(data: Mapping[str, Any]) -> tuple[list[Shape], MeshSettings
 
     Raises:
         ShapeFormatError: If the document is malformed, has an unsupported
-            version, names an unknown shape type, or holds a node or setting
-            that fails validation. The message names the node index and type.
+            version, names an unknown shape type, has a missing or circular
+            reference, or holds a node or setting that fails validation. The
+            message names the node id and type.
     """
     if not isinstance(data, Mapping):
         raise ShapeFormatError(f"expected a JSON object, got {type(data).__name__}")
@@ -217,15 +224,22 @@ def shapes_from_dict(data: Mapping[str, Any]) -> tuple[list[Shape], MeshSettings
     _check_version(data.get("format_version"))
     nodes_in = data.get("nodes")
     roots_in = data.get("roots")
-    if not isinstance(nodes_in, list):
-        raise ShapeFormatError("'nodes' must be a list")
+    if not isinstance(nodes_in, Mapping):
+        raise ShapeFormatError("'nodes' must be an object that maps ids to shapes")
     if not isinstance(roots_in, list):
         raise ShapeFormatError("'roots' must be a list")
 
-    nodes: list[Shape] = []
-    for index, node in enumerate(nodes_in):
-        nodes.append(_decode_node(index, node, nodes))
-    roots = [nodes[_check_ref(ref, len(nodes), "roots")] for ref in roots_in]
+    graph = {node_id: _node_refs(node_id, node, nodes_in) for node_id, node in nodes_in.items()}
+    root_ids = [_check_ref(ref, nodes_in, "roots") for ref in roots_in]
+    try:
+        order = list(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        path = " -> ".join(exc.args[1])
+        raise ShapeFormatError(f"nodes reference each other in a circle: {path}") from exc
+    nodes: dict[str, Shape] = {}
+    for node_id in order:
+        nodes[node_id] = _decode_node(node_id, nodes_in[node_id], nodes)
+    roots = [nodes[node_id] for node_id in root_ids]
 
     settings_in = data.get("settings")
     settings = None if settings_in is None else _settings_from_dict(settings_in)
@@ -247,16 +261,21 @@ def _check_version(version: object) -> None:
         )
 
 
-def _check_ref(ref: object, limit: int, where: str) -> int:
-    if isinstance(ref, bool) or not isinstance(ref, int) or not 0 <= ref < limit:
-        raise ShapeFormatError(
-            f"{where}: reference must be an int in 0..{limit - 1} (an earlier node), got {ref!r}"
-        )
+def _check_ref(ref: object, nodes: Mapping[str, Any], where: str) -> str:
+    if not isinstance(ref, str):
+        raise ShapeFormatError(f"{where}: reference must be a node id (a string), got {ref!r}")
+    if ref not in nodes:
+        raise ShapeFormatError(f"{where}: no node has the id {ref!r}")
     return ref
 
 
-def _decode_node(index: int, node: object, done: list[Shape]) -> Shape:
-    where = f"node {index}"
+def _node_type(node_id: str, node: object) -> tuple[str, type[Shape], Mapping[str, Any]]:
+    """Check a node's id and type; return its name for messages, class and content."""
+    if not isinstance(node_id, str) or _NODE_ID.fullmatch(node_id) is None:
+        raise ShapeFormatError(
+            f"node id {node_id!r} must be a non-empty string of letters, digits, '_' and '-'"
+        )
+    where = f"node {node_id}"
     if not isinstance(node, Mapping):
         raise ShapeFormatError(f"{where}: expected an object, got {type(node).__name__}")
     type_name = node.get("type")
@@ -264,18 +283,37 @@ def _decode_node(index: int, node: object, done: list[Shape]) -> Shape:
     if cls is None:
         known = ", ".join(sorted(_SHAPE_TYPES))
         raise ShapeFormatError(f"{where}: unknown shape type {type_name!r}; known types: {known}")
-    where = f"node {index} ({type_name})"
+    return f"{where} ({type_name})", cls, node
 
+
+def _node_refs(node_id: str, node: object, nodes: Mapping[str, Any]) -> list[str]:
+    """Ids of a node's children, checked to exist."""
+    where, _, content = _node_type(node_id, node)
+
+    def refs() -> Iterator[str]:
+        for key, value in content.items():
+            if key in _REF_FIELDS:
+                yield _check_ref(value, nodes, f"{where}.{key}")
+            elif key in _REF_SEQUENCE_FIELDS:
+                if not isinstance(value, list):
+                    raise ShapeFormatError(f"{where}.{key}: expected a list of node ids")
+                for ref in value:
+                    yield _check_ref(ref, nodes, f"{where}.{key}")
+
+    return list(refs())
+
+
+def _decode_node(node_id: str, node: object, done: Mapping[str, Shape]) -> Shape:
+    """Build one shape; `_node_refs` has checked its references, and ``done`` holds them."""
+    where, cls, content = _node_type(node_id, node)
     kwargs: dict[str, Any] = {}
-    for key, value in node.items():
+    for key, value in content.items():
         if key == "type":
             continue
         if key in _REF_FIELDS:
-            kwargs[key] = done[_check_ref(value, index, f"{where}.{key}")]
+            kwargs[key] = done[value]
         elif key in _REF_SEQUENCE_FIELDS:
-            if not isinstance(value, list):
-                raise ShapeFormatError(f"{where}.{key}: expected a list of node references")
-            kwargs[key] = tuple(done[_check_ref(ref, index, f"{where}.{key}")] for ref in value)
+            kwargs[key] = tuple(done[ref] for ref in value)
         elif key == "points" and isinstance(value, list):
             kwargs[key] = tuple(value)
         else:

@@ -132,7 +132,7 @@ def test_round_trip_through_file(tmp_path):
 def test_single_shape_is_one_root():
     box = Box((0, 0, 0), 1, 1, 1, label="b")
     data = shapes_to_dict(box)
-    assert data["roots"] == [0]
+    assert data["roots"] == ["n1"]
     assert shapes_from_dict(data)[0] == [box]
 
 
@@ -140,19 +140,38 @@ def test_equal_subshapes_are_stored_once():
     box = Box((0, 0, 0), 1, 1, 1)
     same = Box((0, 0, 0), 1, 1, 1)
     data = shapes_to_dict([Translate(box, (1, 0, 0)), Rotate(same, 1.0), box])
-    assert sum(node["type"] == "Box" for node in data["nodes"]) == 1
-    assert data["roots"][2] == 0
+    assert sum(node["type"] == "Box" for node in data["nodes"].values()) == 1
+    assert data["roots"][2] == "n1"
 
 
 def test_children_come_before_parents():
     data = shapes_to_dict(_one_of_each())
-    for index, node in enumerate(data["nodes"]):
+    seen = set()
+    for node_id, node in data["nodes"].items():
         for key in ("operand", "guide"):
             if key in node:
-                assert node[key] < index
+                assert node[key] in seen
         for key in ("operands", "segments"):
-            for ref in node.get(key, []):
-                assert ref < index
+            assert seen.issuperset(node.get(key, []))
+        seen.add(node_id)
+
+
+def test_node_order_does_not_matter():
+    shapes = _one_of_each()
+    data = shapes_to_dict(shapes)
+    data["nodes"] = dict(reversed(data["nodes"].items()))
+    assert shapes_from_dict(data)[0] == shapes
+
+
+def test_ids_stay_valid_when_a_node_is_added_or_edited():
+    cut = Difference(Rectangle((0, 0), 6, 2), Disk((3, 1), 0.5), label="beam")
+    data = shapes_to_dict(cut)
+    data["nodes"] = {"my-line_1": {"type": "Line", "start": [0, 2], "end": [6, 2]}} | data["nodes"]
+    data["roots"].insert(0, "my-line_1")
+    data["nodes"]["n1"]["dy"] = 3.0
+    line, edited = shapes_from_dict(data)[0]
+    assert line == Line((0, 2), (6, 2))
+    assert edited == Difference(Rectangle((0, 0), 6, 3), Disk((3, 1), 0.5), label="beam")
 
 
 def test_operand_labels_are_kept():
@@ -167,16 +186,16 @@ def test_document_layout():
     assert data == {
         "format": "shapemesh.shapes",
         "format_version": "1.0",
-        "nodes": [
-            {
+        "nodes": {
+            "n1": {
                 "type": "Rectangle",
                 "label": "beam",
                 "origin": [0.0, 0.0, 0.0],
                 "dx": 4.0,
                 "dy": 2.0,
             }
-        ],
-        "roots": [0],
+        },
+        "roots": ["n1"],
         "settings": {
             "element_size": None,
             "order": 1,
@@ -205,7 +224,9 @@ def test_save_rejects_non_shapes():
         shapes_to_dict(["not a shape"])  # type: ignore[list-item]
 
 
-def _doc(nodes, roots=(0,), **extra):
+def _doc(nodes, roots=("n1",), **extra):
+    if isinstance(nodes, list):
+        nodes = {f"n{i}": node for i, node in enumerate(nodes, start=1)}
     return {
         "format": "shapemesh.shapes",
         "format_version": "1.0",
@@ -223,24 +244,37 @@ def _doc(nodes, roots=(0,), **extra):
         (_doc([]) | {"format_version": "1.9"}, "not supported"),
         (_doc([]) | {"format_version": 1}, "must be a string"),
         (_doc([]) | {"format_version": "1"}, "MAJOR.MINOR"),
-        (_doc({}), "'nodes' must be a list"),
+        (_doc([]) | {"nodes": []}, "'nodes' must be an object"),
         (_doc([], roots=()) | {"roots": None}, "'roots' must be a list"),
-        (_doc([{"type": "Torus"}]), r"node 0: unknown shape type 'Torus'"),
-        (_doc(["box"]), "node 0: expected an object"),
-        (_doc([{"type": "Sphere", "center": [0, 0, 0], "radius": -1}]), r"node 0 \(Sphere\)"),
-        (_doc([{"type": "Sphere", "center": [0, 0, 0]}]), r"node 0 \(Sphere\)"),
+        (_doc([{"type": "Torus"}]), r"node n1: unknown shape type 'Torus'"),
+        (_doc(["box"]), "node n1: expected an object"),
+        (_doc([{"type": "Sphere", "center": [0, 0, 0], "radius": -1}]), r"node n1 \(Sphere\)"),
+        (_doc([{"type": "Sphere", "center": [0, 0, 0]}]), r"node n1 \(Sphere\)"),
         (
             _doc([{"type": "Sphere", "center": [0, 0, 0], "radius": 1, "colour": "red"}]),
-            r"node 0 \(Sphere\)",
+            r"node n1 \(Sphere\)",
         ),
         (_doc([{"type": "Sphere", "center": [0, 0, 0], "radius": 1, "label": 'a"b'}]), "quotes"),
-        (_doc([{"type": "Translate", "operand": 0, "offset": [1, 0, 0]}]), "earlier node"),
+        (_doc([{"type": "Translate", "operand": 0, "offset": [1, 0, 0]}]), "must be a node id"),
+        (_doc([{"type": "Translate", "operand": "n9", "offset": [1, 0, 0]}]), "no node has the id"),
+        (_doc([{"type": "Translate", "operand": "n1", "offset": [1, 0, 0]}]), "circle: n1 -> n1"),
         (
-            _doc([{"type": "Point", "coord": [0, 0]}, {"type": "Union", "operands": [0, True]}]),
-            "earlier node",
+            _doc(
+                [
+                    {"type": "Translate", "operand": "n2", "offset": [1, 0, 0]},
+                    {"type": "Translate", "operand": "n1", "offset": [1, 0, 0]},
+                ]
+            ),
+            "in a circle",
         ),
-        (_doc([{"type": "Union", "operands": 0}]), "list of node references"),
-        (_doc([{"type": "Point", "coord": [0, 0]}], roots=(1,)), "roots"),
+        (_doc({"a/b": {"type": "Point", "coord": [0, 0]}}), "node id 'a/b' must be"),
+        (_doc({"": {"type": "Point", "coord": [0, 0]}}), "node id '' must be"),
+        (
+            _doc([{"type": "Point", "coord": [0, 0]}, {"type": "Union", "operands": ["n1", True]}]),
+            "must be a node id",
+        ),
+        (_doc([{"type": "Union", "operands": 0}]), "list of node ids"),
+        (_doc([{"type": "Point", "coord": [0, 0]}], roots=("n2",)), "roots: no node has the id"),
         (_doc([], roots=()) | {"settings": []}, "settings: expected an object"),
         (_doc([], roots=()) | {"settings": {"size": 1}}, "unknown keys"),
         (_doc([], roots=()) | {"settings": {"algorithm_2d": "FAST"}}, "unknown algorithm"),

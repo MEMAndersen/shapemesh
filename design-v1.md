@@ -207,7 +207,7 @@ ShapeMeshError(Exception)
 
 - `BuildError` exposes `log: str`. When shapemesh initializes Gmsh it starts the Gmsh logger for the build, so `log` holds every message plus the last error; in a caller-owned session it holds what the caller's logger recorded plus the last error.
 - MSH format problems raise `MeshFormatError`.
-- Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node index and type.
+- Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node id and type.
 - Settings validation raises `ValueError` (from the dataclass `__post_init__`).
 - Structured library errors (geometry, label, build, MSH-format) all derive from `ShapeMeshError`; settings validation and writer-side data-consistency checks raise plain `ValueError`.
 
@@ -645,7 +645,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Gmsh call failures raise `BuildError` with the last Gmsh log text.
 - Empty boolean results raise `GeometryError`.
 - MSH format problems raise `MeshFormatError`.
-- Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node index and type.
+- Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node id and type.
 - Before finalizing Gmsh, capture `gmsh.logger.get()` / `getLastError()` so the log survives cleanup.
 - Error messages include the shape index, label, and operation where possible.
 
