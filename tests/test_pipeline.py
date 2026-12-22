@@ -185,6 +185,23 @@ def test_build_error_log_includes_gmsh_last_error():
     with pytest.raises(BuildError) as caught:
         build(Box((0, 0, 0), 1, 1, 1), settings)
     assert "Mesh.DefinitelyInvalid" in caught.value.log
+    # The logger captured the prefixed message, so the last error is not repeated.
+    assert caught.value.log.startswith("Error:")
+    assert caught.value.log.count("Mesh.DefinitelyInvalid") == 1
+
+
+def test_preinitialized_gmsh_current_model_is_restored():
+    import gmsh
+
+    gmsh.initialize()
+    try:
+        gmsh.model.add("user")
+        gmsh.model.add("other")
+        gmsh.model.setCurrent("user")
+        build(Box((0, 0, 0), 1, 1, 1), MeshSettings())
+        assert gmsh.model.getCurrent() == "user"
+    finally:
+        gmsh.finalize()
 
 
 def test_boolean_union():

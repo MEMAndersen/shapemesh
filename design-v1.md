@@ -1,6 +1,6 @@
 # ShapeMesh v1 — Design Plan
 
-**Status:** Implemented; source of truth for v0.3.0  
+**Status:** Implemented; source of truth for v0.4.0  
 **Date:** 2026-10-24  
 **Package:** `shapemesh`  
 **Source:** Python port of the discontinued Rust `geommesh`
@@ -81,6 +81,7 @@ shapemesh/
 │       ├── shapes.py
 │       ├── settings.py
 │       ├── mesh.py        # Mesh + MSH 4.1 reader/writer
+│       ├── embedding.py   # point location and polyline segmentation in host elements
 │       ├── builder.py
 │       ├── shapes_io.py   # JSON save/load of shape graphs
 │       └── errors.py
@@ -143,7 +144,7 @@ Rules:
 - `Path` is an ordered chain of two or more `Line` or `CircleArc` segments, passed either variadically (``Path(line, arc)``) or as one sequence (``Path([line, arc])``), matching the boolean constructors. Consecutive endpoints must coincide within `1e-7 * scale`, and consecutive tangents must agree within a sine tolerance of `1e-7`. A path whose first start and last end coincide is closed and must also be tangent-continuous at the closure. Segment labels are consumed; the `Path` label applies to every realized curve.
 - `Polyline` exposes read-only `start` and `end` properties returning `points[0]` and `points[-1]`; a closed polyline has equal endpoints.
 - `Point` is rejected as a vertex coordinate; use `.coord`.
-- `label` is keyword-only, non-empty, stripped, at most 127 characters (a defensive cap; MSH 4.1 imposes no such limit), and must not contain quotes or newlines.
+- `label` is keyword-only, non-empty, stripped, at most 127 characters (a defensive cap; MSH 4.1 imposes no such limit), and must not contain quotes or newlines. When stripping changes the label, a `UserWarning` is attributed to the first stack frame outside the shapemesh package, so it points at the caller.
 - Shapes are frozen and hashable.
 - `a | b`, `a & b`, and `a - b` desugar to binary `Union`, `Intersection`, and `Difference`.
 - N-ary booleans use the explicit classes, accepting either variadic shapes or a single sequence (`Union(a, b, c)` or `Union([a, b, c])`).
@@ -204,7 +205,7 @@ ShapeMeshError(Exception)
 └── BuildError(ShapeMeshError, RuntimeError)    # Gmsh failure; carries log text
 ```
 
-- `BuildError` exposes `log: str`.
+- `BuildError` exposes `log: str`. When shapemesh initializes Gmsh it starts the Gmsh logger for the build, so `log` holds every message plus the last error; in a caller-owned session it holds what the caller's logger recorded plus the last error.
 - MSH format problems raise `MeshFormatError`.
 - Saved-shape format problems, including shape validation failures on load, raise `ShapeFormatError` naming the node index and type.
 - Settings validation raises `ValueError` (from the dataclass `__post_init__`).
@@ -276,7 +277,7 @@ keyword operand forms are mutually exclusive.
 
 `Extrude`, `Revolve`, and `ExtrudeAlong` follow the same frozen, hashable node pattern and support `dataclasses.replace`. Each occurrence realizes its operand (and guide) independently, calls one OCC operation, filters the returned entities to the result's top dimension, and removes the now-unused source and guide entities. Operation-local cleanup does not affect other occurrences of the same immutable shape.
 
-`Path` uses the same custom-constructor pattern: it accepts variadic segments or a single sequence, plus a keyword-only `segments` tuple for `dataclasses.replace`. It realizes each segment independently and returns the individual curves; `ExtrudeAlong` builds the transient wire from them. `Path` does not create or track a wire itself.
+`Path` uses the same custom-constructor pattern: it accepts variadic segments or a single sequence, plus a keyword-only `segments` tuple for `dataclasses.replace`. It realizes the segments through shared joint points (each joint sits at the previous segment's end; a closed path reuses its first point) and returns the individual curves; `ExtrudeAlong` builds the transient wire from them. `Path` does not create or track a wire itself.
 
 ### 7.2 Labels and physical groups
 
@@ -364,7 +365,7 @@ mesh.nodes.coords_for(tags)
 - `coords_for` follows the same input rules and returns a new writable array with shape `(3,)` for scalar input or `tags.shape + (3,)` otherwise. In particular, an `(M, k)` connectivity query materializes `M * k * 3` coordinate values.
 - Non-integer values, including booleans and integral-valued floats, raise `TypeError`. Empty queries return empty arrays with the appropriate shape. Missing, negative, and out-of-range tags raise `KeyError` listing up to five missing tags. There is no missing-tag ignore mode.
 - Lookup is built lazily on first use and cached on `NodeTable`; `Mesh` adds no wrappers. Concurrent cache construction is a benign race because all results are identical.
-- All node-aligned arrays are frozen by `NodeTable.__post_init__`, including standalone tables not yet owned by a `Mesh`.
+- `NodeTable.__post_init__` and `ElementBlock.__post_init__` take read-only copies of their arrays (the caller's arrays are left untouched and later writes through a view base cannot leak in) and validate shapes: node `tags` are 1D integers, `coords` is `(N, 3)`, classification arrays are `(N,)`, and element `connectivity` is `(M, k)` with `k` matching the element type when it is known. Violations raise `ValueError`.
 - `read_msh()` validates node-tag uniqueness immediately and raises `MeshFormatError`. A manually constructed `NodeTable` detects duplicates while building its first lookup and raises `ValueError`.
 - The cached strategy is selected in this order:
   1. **Contiguous:** empty tags or strictly ascending tags with unit stride. Lookup is `tag - first_tag`; no auxiliary arrays are cached.
@@ -401,6 +402,24 @@ class TypeBlockView:
 - `Mesh.node_indices_in_group(name, dim)` returns unique, sorted, read-only `np.intp` node rows referenced by the group's elements. Both helpers raise `KeyError` for unknown groups and preserve overlapping groups because selection is entity-based.
 - First construction is linear in the number of elements and performs one connectivity and, when needed, one element-tag concatenation per type. Cached `blocks_by_type()` calls and their mappings require no further element-block concatenation. Group helpers reuse these cached views; node selection additionally pays for the final uniqueness pass.
 - **Breaking in 0.2.0:** `Mesh.to_numpy`, `NumpyMesh`, and `NumpyElementBlock` are removed without a deprecation shim. `TypeBlockView` and `BlockSlice` replace the useful numerical projection while `Mesh` remains the canonical model.
+
+### 7.5a Embedding in host elements
+
+```python
+segments = segment_polylines(mesh, polylines, hosts=None, tol=1e-9)
+located = locate_points(mesh, points, hosts=None, tol=1e-9)
+```
+
+- Embeds geometry that is not part of the mesh, such as reinforcement bars, into host elements. Pure numpy; no Gmsh session and no file format change. Results are computed on demand and not stored on `Mesh`.
+- `polylines` takes `Line` and `Polyline` shapes (their labels are kept in `Segments.labels`; the shapes are not meshed unless also passed to `build`) or point arrays. Other curves raise `TypeError`; discretise them first.
+- `hosts` is a physical group name or a sequence of names (each at the group's highest dimension), or a mapping from element types to rows of `blocks_by_type()`; the default is every supported element of the highest dimension. Supported hosts: `TRI3/6`, `QUAD4/8/9`, `TET4/10`, `HEX8/20/27`. Hosts are straight-sided: only corner nodes are used.
+- Three views of one result, all derived from flat arrays and the mesh the result keeps a reference to:
+  - Objects for reading: `segments[i]` (and iteration, `segments.of_polyline(index or label)`) is a `Segment` with `polyline`, `label`, `piece`, `t`, `start`, `end`, `length`, `shared`, `outside`, and `hosts`, a tuple of `SegmentHost(type, row, tag, connectivity, xi_start, xi_end)`. `located[i]` is a tuple of `PointHost(type, row, tag, connectivity, xi)`. `xi` has as many components as the host has dimensions.
+  - Tables per element type for vectorized code: `segments.by_type()` gives a read-only `{ElementType: SegmentHostTable}` with one row per (segment, host) pair (`segment`, `rows`, `element_tags`, `connectivity`, `xi (n, 2, dim)`, `points`, `lengths`); `located.by_type()` gives `PointHostTable`s. Like `Mesh.blocks_by_type`.
+  - Flat arrays: `Segments` lists, per segment, its polyline, piece, piece parameters, end points, and a variable-length host list (`host_offsets`, `host_types`, `host_rows`, `host_xi` padded to three components). A segment along a shared element boundary lists every element sharing it (`shared`); a part outside every host has no host (`outside`). Zero-length touches of an edge or vertex produce no segment. `PointHosts` is the same for points.
+- Parametric coordinates use the Gmsh reference elements, padded to three components. Simplices are exact; quadrilaterals and hexahedra use a Gauss-Newton inversion of the bilinear or trilinear corner map.
+- Algorithm: host elements become affine sub-simplex constraints (quadrilaterals as two triangles, hexahedra as six tetrahedra around a diagonal, exact for planar faces; triangles add two bounds on the distance from their plane). Elements are binned in a uniform cell grid (cell size half the median element box). Each polyline piece visits only the cells it crosses, in order; an element is tested once per piece (in the first visited cell inside its box), prefiltered by a line-box slab test, and clipped exactly. The tolerance only decides lines parallel to a boundary, so neighbouring elements meet at the same parameter.
+- `benchmarks/embedding.py`: 10,000 diagonal three-point bars in a unit cube of 1,014,082 `TET10` give 2,286,029 segments in about 36 s (meshing takes about 76 s); 36,447 `TET10` take about 7 s. Possible speedups if needed: a compiled kernel (e.g. numba) for the per-pair work, or an R-tree for strongly graded meshes.
 
 ### 7.6 Element types
 
@@ -506,7 +525,7 @@ release lock
 | Point | `occ.addPoint` | 0 |
 | Line | `occ.addLine` | 1 |
 | Polyline | points + individual `occ.addLine` edges | 1 |
-| Path | individual segment realization; no wire | 1 |
+| Path | segment curves through shared joint points; no wire | 1 |
 | Circle | `occ.addCircle` (r, normal + automatic in-plane axis) | 1 |
 | CircleArc | `occ.addCircleArc` (start, transient midpoint, end; `center=False`) | 1 |
 | Ellipse | `occ.addEllipse` (major/minor radii + oriented local major axis) | 1 |
@@ -531,9 +550,9 @@ Notes:
 - Transforms pass the operand's complete top-dimensional dimtag list to one OCC call, preserving shared topology across multi-entity operands. OCC may replace lower-dimensional boundary tags during a transform, so realization never caches those tags; final entity records are read after all operations.
 - Extrusions filter the OCC result to the target top dimension. `occ.extrude`, `occ.revolve`, and `occ.addPipe` also return caps, lateral faces, and other lower-dimensional entities; these are not tracked as the operation result.
 - After extrusion, the transient source is removed recursively. `ExtrudeAlong` also removes its guide. This cleanup is operation-local: it never deletes other independently realized occurrences or unrelated lower-dimensional shapes.
-- `ExtrudeAlong` passes a transient `addWire` container to `occ.addPipe`. A guide may realize as exactly one smooth curve or as a tangent-continuous `Path`. Lines, circles, ellipses, circular arcs, and revolution-generated arcs are supported as single curves. Multi-curve `Union`/`Polyline` guides, sharp corners, branching, disconnected curves, and unsuitable profile placement are unsupported; OCC may otherwise return partial or degenerate geometry instead of raising. `Path` validates connectivity and tangency before Gmsh, so a valid path is safe to sweep.
+- `ExtrudeAlong` passes a transient `addWire` container to `occ.addPipe`. A guide may realize as exactly one smooth curve or as a tangent-continuous `Path`. Lines, circles, ellipses, circular arcs, and revolution-generated arcs are supported as single curves. Multi-curve `Union`/`Polyline` guides, sharp corners, branching, disconnected curves, and unsuitable profile placement are unsupported; OCC may otherwise return partial or degenerate geometry instead of raising. `Path` validates connectivity and tangency before Gmsh, and realizes consecutive segments through one shared OCC point per joint, so endpoints that only match within the connectivity tolerance still form a connected wire.
 - `CircleArc` realizes through a transient midpoint point, which is removed immediately. This makes major arcs (up to but excluding a full turn) unambiguous.
-- `Path` realizes each segment independently and returns the individual curves; `ExtrudeAlong` assembles them into the transient wire.
+- `Path` realizes its segments through shared joint points and returns the individual curves; `ExtrudeAlong` assembles them into the transient wire.
 - A `Polygon` labels its surface, not its boundary curves.
 - `occ.synchronize()` is still required in Python. The Rust FFI wrapper is dropped, not the Gmsh synchronization call.
 - `fragment` is skipped when there are zero or one live entities; the label map is the identity in that case.
@@ -610,7 +629,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 ## 10. Settings semantics
 
 - `element_size` sets the target mesh size at every model point via `gmsh.model.mesh.setSize` before meshing. `h` must be positive.
-- `order` is `1..5`; applied via `gmsh.option.setNumber("Mesh.ElementOrder", order)`
+- `order` is `1..5` and accepts any integral type (e.g. `np.int64`), stored as a Python `int`; applied via `gmsh.option.setNumber("Mesh.ElementOrder", order)`
   before `generate`, which is given the model dimension. Setting the option before
   generation is required; `gmsh.model.mesh.setOrder` only changes an existing mesh.
 - `optimize=True` calls `optimize("")` for linear meshes and `optimize("HighOrder")`
@@ -655,7 +674,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 | Path | ≥2 `Line`/`CircleArc` segments; consecutive endpoints coincide within `1e-7 * scale`; consecutive tangents align within sine `1e-7`; closed paths also check the closure joint |
 | Circle | Radius > 0; finite nonzero `normal` |
 | Ellipse | `rx > 0`, `ry > 0`; finite nonzero `normal`; explicit `x_axis` finite, nonzero, and perpendicular to `normal` within `1e-12` |
-| Polygon | ≥3 points; all vertices distinct; no repeated final point; consecutive points distinct; non-collinear; planar within `1e-7 * scale` |
+| Polygon | ≥3 points; all vertices distinct; no repeated final point; consecutive points distinct; non-collinear; planar within `1e-7 * scale`; simple (in the polygon plane, non-adjacent edges do not touch and adjacent edges do not fold back, with area tolerance `1e-7 * scale**2`) |
 | Rectangle | `dx > 0`, `dy > 0` |
 | Disk | Radius > 0; finite nonzero `normal` |
 | EllipticalDisk | `rx > 0`, `ry > 0`; finite nonzero `normal`; explicit `x_axis` finite, nonzero, and perpendicular to `normal` within `1e-12` |
@@ -699,6 +718,8 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Flat-view tests for sparse tags, multiple and empty blocks, slice and tag alignment, read-only cached views, group selections, overlapping groups, and both built and MSH-read meshes. Cache identity and single-block tag sharing guard against repeated or unnecessary concatenation; §7.5 documents the construction and reuse costs.
 - `examples/block_views.py` demonstrates flat element-type views, entity slices, and physical-group element/node row selections.
 - `examples/rebar_hook.py` demonstrates one swept rebar solid combining a straight segment, a 90° circular hook, and a tail.
+- `examples/embedded_bars.py` demonstrates `segment_polylines` and `locate_points`: labelled `Line` and `Polyline` bars hosted by one group, a bar on shared edges, a bar leaving the hosts, the object and per-type table views with a map-back check, monitoring points, and the same calls on a tetrahedral mesh.
+- Embedding tests cover diagonal bars in `TRI6` plates and `TET10` cubes, distorted `QUAD4` and sheared `HEX8` grids, bars along interior edges (every element around the edge is a host), along the boundary, out of plane, leaving the hosts, host subsets, many bars and pieces, point location including mesh vertices, back-mapping of parametric coordinates, hosts by group name, shape input with labels, the object and table views against the flat arrays, and input errors.
 - `benchmarks/node_lookup.py` is a manual, non-CI benchmark covering contiguous, unsorted contiguous, mildly sparse, highly sparse, and random-order tags at `1e3`, `1e5`, `1e6`, and `1e7` nodes with scalar and `1`/`1e3`/`1e6`-tag queries. Run the full matrix with `uv run python benchmarks/node_lookup.py` or a small smoke run with `--quick`.
 - Main-thread-only build guard (worker thread without Gmsh raises a clear error); worker-thread builds with Gmsh pre-initialized serialize.
 - Settings validation and `with_` test.
@@ -712,14 +733,16 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Type checking: pyright.
 - Tests: pytest.
 - Python: `>=3.12`.
-- Runtime dependencies: `numpy`, `gmsh>=4.0`.
+- Runtime dependencies: `numpy`, `gmsh>=4.12`.
 - Dev dependencies: pytest, ruff, pyright.
 - License: LGPL-3.0-or-later, with Gmsh attribution in the README.
 - CI matrix: Python 3.12–3.15 on Linux, macOS, Windows; Gmsh 4.15.2, with Ruff,
   Pyright, warnings-as-errors tests, and a distribution build/install gate in
-  `.github/workflows/ci.yml`.
-- Gmsh policy: requires 4.0+; tested with 4.15.2. New element types require a `shapemesh` update.
-- Version: `0.3.0`.
+  `.github/workflows/ci.yml`. A `vX.Y.Z` tag runs `.github/workflows/release.yml`,
+  which runs CI, publishes the verified distributions to PyPI through trusted
+  publishing, and creates the GitHub release.
+- Gmsh policy: requires 4.12+ (the first release with `occ.addCircleArc(..., center=False)`); tested with 4.15.2 and, in a separate CI job, 4.12.0. New element types require a `shapemesh` update.
+- Version: `0.4.0`.
 
 ## 16. Roadmap (not v1)
 

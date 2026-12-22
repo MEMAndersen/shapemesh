@@ -20,6 +20,17 @@
 from __future__ import annotations
 
 from .builder import build
+from .embedding import (
+    PointHost,
+    PointHosts,
+    PointHostTable,
+    Segment,
+    SegmentHost,
+    SegmentHostTable,
+    Segments,
+    locate_points,
+    segment_polylines,
+)
 from .errors import (
     BuildError,
     GeometryError,
@@ -70,7 +81,7 @@ from .shapes import (
 from .shapes_io import load_shapes, save_shapes, shapes_from_dict, shapes_to_dict
 
 # Hatchling reads this value; keep it as the single source of truth.
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "Algorithm2D",
@@ -102,11 +113,18 @@ __all__ = [
     "Path",
     "PhysicalGroup",
     "Point",
+    "PointHost",
+    "PointHostTable",
+    "PointHosts",
     "Polygon",
     "Polyline",
     "Rectangle",
     "Revolve",
     "Rotate",
+    "Segment",
+    "SegmentHost",
+    "SegmentHostTable",
+    "Segments",
     "Shape",
     "ShapeFormatError",
     "ShapeMeshError",
@@ -118,7 +136,9 @@ __all__ = [
     "Vec3Like",
     "build",
     "load_shapes",
+    "locate_points",
     "save_shapes",
+    "segment_polylines",
     "shapes_from_dict",
     "shapes_to_dict",
 ]
