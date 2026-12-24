@@ -642,12 +642,14 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - MSH format problems raise `MeshFormatError`.
 - Before finalizing Gmsh, capture `gmsh.logger.get()` / `getLastError()` so the log survives cleanup.
 - Error messages include the shape index, label, and operation where possible.
+- A successful build logs through Python's `logging` (logger `shapemesh.builder`): one `INFO` line with the node and element counts and the time, and each Gmsh warning as `WARNING` when shapemesh initialized Gmsh. shapemesh adds no handlers and sets no levels.
 
 ## 12. Threading and Gmsh lifecycle
 
 - A process-wide `threading.RLock` wraps the entire build, not just `initialize`/`finalize`.
 - `gmsh.isInitialized()` is checked before initialization.
 - `shapemesh` finalizes Gmsh only if it initialized it.
+- `gmsh.initialize()` replaces the SIGINT handler by the system default, and `gmsh.finalize()` does not put it back. `build()` saves and restores it, so Ctrl-C raises `KeyboardInterrupt` again after the build. During the build Ctrl-C ends the process.
 - When a build uses an existing Gmsh session, every global option it touches is
   restored during cleanup, including after failures.
 - `build()` must be called from the main thread to *initialize* Gmsh: Gmsh installs a SIGINT handler (kept so Ctrl-C stops meshing gracefully), which Python only permits on the main thread. Once Gmsh is initialized on the main thread, worker threads may call `build()` (serialized by the lock).
