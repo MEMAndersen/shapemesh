@@ -26,7 +26,10 @@ serializes builds.
 from __future__ import annotations
 
 import contextlib
+import logging
+import signal
 import threading
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -51,6 +54,9 @@ __all__ = ["build"]
 
 _LOCK = threading.RLock()
 
+_logger = logging.getLogger(__name__)
+_GMSH_WARNING = "Warning: "
+
 _RESERVED_OPTIONS = frozenset(
     {"General.Terminal", "Mesh.Algorithm", "Mesh.Algorithm3D", "Mesh.ElementOrder"}
 )
@@ -61,6 +67,9 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
 
     A single `Shape` is normalized to a one-element sequence. Each shape with a
     label becomes a physical group of the same name in the resulting mesh.
+
+    Logs the size of the mesh and the time, and Gmsh's warnings when shapemesh
+    initialized Gmsh.
 
     Args:
         shapes: A shape or a sequence of shapes to mesh.
@@ -80,9 +89,11 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
     _validate_build(shape_list)
     _validate_settings(settings)
 
+    start = time.perf_counter()
     with _LOCK:
         import gmsh
 
+        interrupt_handler: Any = None
         owned = not gmsh.isInitialized()
         if owned:
             if threading.current_thread() is not threading.main_thread():
@@ -90,8 +101,10 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
                     "build() must be called from the main thread to initialize Gmsh; "
                     "initialize Gmsh on the main thread first, or use multiprocessing"
                 )
-            # Keep interruptible=True (the default) so Ctrl-C stops meshing
-            # gracefully; this is also why initialization needs the main thread.
+            # Keep interruptible=True (the default) so Ctrl-C stops the program
+            # while Gmsh is meshing; this is also why initialization needs the
+            # main thread. Gmsh does not put the previous handler back.
+            interrupt_handler = signal.getsignal(signal.SIGINT)
             gmsh.initialize()
             # Record Gmsh's messages so a BuildError can carry the full log. In a
             # caller-owned session the caller decides whether the logger runs.
@@ -106,7 +119,9 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
             gmsh.model.add("shapemesh")
             added = True
             _apply_settings(gmsh, settings)
-            return _build_mesh(gmsh, shape_list, settings)
+            mesh = _build_mesh(gmsh, shape_list, settings)
+            if owned:
+                _log_gmsh_warnings(gmsh)
         except ShapeMeshError:
             raise
         except Exception as exc:
@@ -117,9 +132,19 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
             if owned:
                 gmsh.logger.stop()
                 gmsh.finalize()
+                if interrupt_handler is not None:
+                    signal.signal(signal.SIGINT, interrupt_handler)
             else:
                 _restore_options(gmsh, saved_options)
                 _restore_current_model(gmsh, previous_model)
+    _logger.info(
+        "meshed %d shapes: %d nodes, %d elements, %.1f s",
+        len(shape_list),
+        mesh.num_nodes,
+        mesh.num_elements,
+        time.perf_counter() - start,
+    )
+    return mesh
 
 
 def _normalize_shapes(shapes: Shape | Sequence[Shape]) -> list[Shape]:
@@ -193,6 +218,12 @@ def _restore_current_model(gmsh: Any, name: str) -> None:
     # The caller's model may already be gone; then there is nothing to restore.
     with contextlib.suppress(Exception):
         gmsh.model.setCurrent(name)
+
+
+def _log_gmsh_warnings(gmsh: Any) -> None:
+    for line in gmsh.logger.get():
+        if line.startswith(_GMSH_WARNING):
+            _logger.warning("Gmsh: %s", line.removeprefix(_GMSH_WARNING))
 
 
 def _capture_log(gmsh: Any) -> str:
