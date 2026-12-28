@@ -399,7 +399,11 @@ def _common(
     if not boundary:
         occ.remove(sides, recursive=True)
         return {side: [] for side in sides}
+    # Gmsh reports a side that is gone by its old tag, and gives new parts the first free tags
+    # after the highest one. An entity with a higher tag keeps the old tags from being used again.
+    guard = occ.copy(boundary[:1])
     result, pieces = occ.intersect(sides, boundary, removeObject=True, removeTool=True)
+    occ.remove(guard, recursive=True)
     dimension = sides[0][0]
     # Where the two only cross or touch, they share something of a lower dimension.
     occ.remove([dimtag for dimtag in result if dimtag[0] != dimension], recursive=True)

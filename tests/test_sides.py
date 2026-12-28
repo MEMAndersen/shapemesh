@@ -17,6 +17,7 @@
 
 import dataclasses
 import math
+import random
 
 import gmsh
 import numpy as np
@@ -56,6 +57,7 @@ from shapemesh import (
     side_names,
     sides_of,
 )
+from shapemesh.sides import realize_sides
 
 SETTINGS = MeshSettings(element_size=0.25)
 FINE = MeshSettings(element_size=0.05)
@@ -215,6 +217,24 @@ def test_sides_joined_into_one_edge_stay_apart():
     mesh, entities = _built(Side(joined, "y_max", source=right))
     np.testing.assert_allclose(_measure(mesh, entities), 2.0, rtol=RTOL)
     assert len(mesh.entities(dim=2)) == 1
+
+
+def test_side_that_is_gone_gets_no_part_of_another_in_any_order():
+    left, right = Rectangle((0, 0), 2, 1), Rectangle((1, 0), 2, 1)
+    joined = left | right
+    gone = {Side(joined, "x_max", source=left), Side(joined, "x_min", source=right)}
+    sides = list(sides_of(joined))
+    gmsh.initialize(interruptible=False)
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        for seed in range(60):
+            random.Random(seed).shuffle(sides)
+            gmsh.model.add("sides")
+            found = realize_sides(gmsh, joined, sides)
+            assert {side for side, dimtags in found.items() if not dimtags} == gone
+            gmsh.model.remove()
+    finally:
+        gmsh.finalize()
 
 
 def test_side_removed_by_a_cut_is_an_error_that_names_it():
