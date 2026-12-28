@@ -23,7 +23,8 @@ belonging to each labelled shape.
 
 - **13 shape primitives:** `Point`, `Line`, `Polyline`, `Circle`, `CircleArc`,
   `Ellipse`, `Polygon`, `Rectangle`, `Disk`, `EllipticalDisk`, `Sphere`, `Box`,
-  `Cylinder`. Missing something? Open an issue — the v1 set is intentionally
+  `Cylinder`. `Polyline.rounded` rounds corners with arcs of straight segments,
+  for example for bent bars. Missing something? Open an issue — the v1 set is intentionally
   small.
 - **n-ary booleans:** `Union`, `Intersection`, `Difference` with variadic or
   sequence constructors.

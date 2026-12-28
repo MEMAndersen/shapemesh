@@ -189,6 +189,102 @@ def test_polyline_closed():
         Polyline([(0, 0, 0), (1, 0, 0), (0, 0, 0)])  # closed but only 2 distinct points
 
 
+def _distance(first, second):
+    return (first - second).length()
+
+
+def test_rounded_polyline_replaces_a_corner_with_an_arc():
+    bar = Polyline.rounded([(0, 0), (0, 2), (3, 2)], [0, 0.5, 0], label="bar")
+    assert bar.label == "bar"
+    assert len(bar.points) == 11  # the ends, and 8 segments for a quarter of 32
+    assert bar.start == Vec3(0, 0)
+    assert bar.end == Vec3(3, 2)
+    arc = bar.points[1:-1]
+    assert _distance(arc[0], Vec3(0, 1.5)) == pytest.approx(0, abs=1e-12)
+    assert _distance(arc[-1], Vec3(0.5, 2)) == pytest.approx(0, abs=1e-12)
+    for point in arc:
+        assert _distance(point, Vec3(0.5, 1.5)) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("corner", "segments_per_circle", "count"),
+    [
+        ((1, 1), 32, 8),
+        ((1, 1), 4, 1),
+        ((1, 1), 5, 2),
+        ((0, 1), 32, 12),  # turns by 135 degrees
+        ((2, 0.01), 32, 1),  # hardly turns
+    ],
+)
+def test_rounded_polyline_segments_are_a_share_of_a_circle(corner, segments_per_circle, count):
+    line = Polyline.rounded([(0, 0), (1, 0), corner], 0.1, segments_per_circle=segments_per_circle)
+    assert len(line.points) == count + 3
+
+
+def test_rounded_polyline_has_a_radius_for_each_corner():
+    points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)]
+    sharp_first = Polyline.rounded(points, [0, 0, 0.2, 0])
+    assert sharp_first.points[:2] == (Vec3(0, 0, 0), Vec3(1, 0, 0))
+    # The second bend is in the plane of y and z.
+    for point in sharp_first.points[2:-1]:
+        assert point.x == 1
+        assert _distance(point, Vec3(1, 0.8, 0.2)) == pytest.approx(0.2)
+    assert Polyline.rounded(points, 0) == Polyline(points)
+    assert Polyline.rounded(points, 0.2) == Polyline.rounded(points, np.array([0, 0.2, 0.2, 0]))
+
+
+def test_rounded_polyline_keeps_points_on_a_straight_line():
+    points = [(0, 0), (1, 0), (2, 0)]
+    assert Polyline.rounded(points, 0.1) == Polyline(points)
+
+
+def test_rounded_polyline_arcs_can_meet():
+    hook = Polyline.rounded([(0, 0), (1, 0), (1, 0.4), (0, 0.4)], 0.2)
+    assert len(hook.points) == 19  # 16 segments with one shared point, and the ends
+    for point in hook.points[1:-1]:
+        assert _distance(point, Vec3(0.8, 0.2)) == pytest.approx(0.2)
+
+
+def test_rounded_closed_polyline():
+    square = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]
+    stirrup = Polyline.rounded(square, 0.1)
+    assert stirrup.closed
+    assert len(stirrup.points) == 4 * 9 + 1
+    assert all(max(abs(p.x - 0.5), abs(p.y - 0.5)) <= 0.5 + 1e-12 for p in stirrup.points)
+    circle = Polyline.rounded(square, 0.5)
+    assert circle.closed
+    assert len(circle.points) == 33
+    first_sharp = Polyline.rounded(square, [0, 0.1, 0.1, 0.1, 0])
+    assert first_sharp.start == first_sharp.end == Vec3(0, 0)
+
+
+@pytest.mark.parametrize(
+    ("points", "radii", "message"),
+    [
+        ([(0, 0), (1, 0), (1, 1)], 1.1, "do not fit between points 0 and 1"),
+        ([(0, 0), (2, 0), (2, 1), (0, 1)], 0.6, "do not fit between points 1 and 2"),
+        ([(0, 0), (1, 0), (1, 1)], -0.1, "must not be negative"),
+        ([(0, 0), (1, 0), (1, 1)], [0, math.nan, 0], r"radii\[1\]"),
+        ([(0, 0), (1, 0), (1, 1)], [0.1], "each of 3 points"),
+        ([(0, 0), (1, 0), (1, 1)], [0.1, 0.1, 0], "ends of an open"),
+        ([(0, 0), (1, 0), (1, 1)], "0.1", "a number or a sequence"),
+        ([(0, 0), (1, 0), (1, 1), (0, 0)], [0.1, 0.1, 0.1, 0], "must be equal"),
+        ([(0, 0), (1, 0), (0.5, 0)], 0.1, "turns straight back at point 1"),
+        ([(0, 0)], 0.1, "at least 2 points"),
+        ([(0, 0), (0, 0), (1, 0)], 0.1, "consecutive identical"),
+    ],
+)
+def test_rounded_polyline_validation(points, radii, message):
+    with pytest.raises(GeometryError, match=message):
+        Polyline.rounded(points, radii)
+
+
+@pytest.mark.parametrize("segments", [2, 8.0, True, "8"])
+def test_rounded_polyline_needs_a_number_of_segments(segments):
+    with pytest.raises(GeometryError, match="segments_per_circle"):
+        Polyline.rounded([(0, 0), (1, 0), (1, 1)], 0.1, segments_per_circle=segments)
+
+
 def test_polygon_validation():
     assert Polygon([(0, 0, 0), (1, 0, 0), (0, 1, 0)]).dimension == 2
     with pytest.raises(GeometryError):

@@ -110,6 +110,7 @@ If MSH I/O grows too large, split `mesh.py` into `mesh.py` and `msh.py`.
 Point(coord, *, label=None)
 Line(start, end, *, label=None)
 Polyline(points, *, label=None)             # closed iff points[0] == points[-1]
+Polyline.rounded(points, radii, *, segments_per_circle=32, label=None)  # arcs as straight segments
 Circle(center, radius, *, normal=(0, 0, 1), label=None)  # 1D curve; any plane
 CircleArc(center, start, angle, *, normal=(0, 0, 1), label=None)  # signed sweep
 Path(*segments, label=None)                 # variadic or one sequence; Line/CircleArc
@@ -142,6 +143,7 @@ Rules:
 - Direction vectors use scale-safe normalization. An explicit x-axis must be perpendicular to the normal within `1e-12` after normalization; the small remaining normal component is projected out before realization.
 - `CircleArc` sweeps `start` around `center` by a signed `angle` about `normal` using the right-hand rule. The start radial must be perpendicular to `normal`, and `0 < abs(angle) < 2 * math.pi`; use `Circle` for a full circle.
 - `Path` is an ordered chain of two or more `Line` or `CircleArc` segments, passed either variadically (``Path(line, arc)``) or as one sequence (``Path([line, arc])``), matching the boolean constructors. Consecutive endpoints must coincide within `1e-7 * scale`, and consecutive tangents must agree within a sine tolerance of `1e-7`. A path whose first start and last end coincide is closed and must also be tangent-continuous at the closure. Segment labels are consumed; the `Path` label applies to every realized curve.
+- `Polyline.rounded(points, radii, *, segments_per_circle=32, label=None)` returns a `Polyline` whose corners are replaced by arcs of straight segments, for consumers that only take straight pieces, such as `segment_polylines`. `radii` is one number for every corner or one for each point, with 0 for a sharp corner and at the ends of an open polyline. An arc touches both neighbouring lines and its points lie on the circle, so it is slightly shorter than the true arc. It gets `ceil(angle / (2 * math.pi) * segments_per_circle)` segments. The result is a plain polyline: corners and radii are not kept or saved. Use `CircleArc` and `Path` for exact arcs.
 - `Polyline` exposes read-only `start` and `end` properties returning `points[0]` and `points[-1]`; a closed polyline has equal endpoints.
 - `Point` is rejected as a vertex coordinate; use `.coord`.
 - `label` is keyword-only, non-empty, stripped, at most 127 characters (a defensive cap; MSH 4.1 imposes no such limit), and must not contain quotes or newlines. When stripping changes the label, a `UserWarning` is attributed to the first stack frame outside the shapemesh package, so it points at the caller.
@@ -670,6 +672,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 | Point | Valid `Vec3` |
 | Line | Start ≠ end |
 | Polyline | ≥2 points; consecutive points distinct; closed iff first == last; closed form needs ≥3 distinct points |
+| `Polyline.rounded` | As `Polyline`; radii finite and ≥0, one for all or one for each point; arcs fit between neighbouring corners; no straight turn back at a rounded corner; integer `segments_per_circle` ≥3 |
 | CircleArc | Start ≠ center; finite nonzero `normal`; start radial perpendicular to `normal` within `1e-12`; finite nonzero `angle` with magnitude less than `2 * math.pi` |
 | Path | ≥2 `Line`/`CircleArc` segments; consecutive endpoints coincide within `1e-7 * scale`; consecutive tangents align within sine `1e-7`; closed paths also check the closure joint |
 | Circle | Radius > 0; finite nonzero `normal` |
@@ -710,6 +713,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Label merge test: same label and dimension produce one group containing both entities.
 - Point-only 0D meshing.
 - Polyline/Polygon entity-count tests.
+- `Polyline.rounded` tests cover open, closed, and spatial polylines, arcs that meet, straight points, segment counts, and invalid radii.
 - Empty boolean → `GeometryError`.
 - MSH4 roundtrip through Gmsh and through `Mesh.read_msh`.
 - Unknown element type tolerance test (reader skips unknown types; writer rejects them).
