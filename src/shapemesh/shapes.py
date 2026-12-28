@@ -467,6 +467,60 @@ class Polyline(Shape):
         object.__setattr__(self, "points", _normalize_point_sequence(points, type(self).__name__))
         self.__post_init__()
 
+    @classmethod
+    def rounded(
+        cls,
+        points: Sequence[Vec3Like],
+        radii: float | Sequence[float],
+        *,
+        segments_per_circle: int = 32,
+        label: str | None = None,
+    ) -> Polyline:
+        """Return a polyline whose corners are rounded by arcs of straight segments.
+
+        The two ends of an arc lie on the lines beside its corner, and all its points lie on the
+        circle that touches both lines. The polyline does not keep the corners and radii.
+
+        Args:
+            points: Two or more vertices, including the corners to round. If the first and last
+                points coincide, the polyline is closed.
+            radii: One radius for every corner, or a sequence with a radius for each point, where
+                0 leaves a corner sharp. The two ends of an open polyline have no corner, so their
+                radii in a sequence must be 0. In a closed polyline, the first and last radii
+                belong to the same corner and must be equal. A point where the polyline goes
+                straight on is kept as it is.
+            segments_per_circle: How many segments a full circle would have. An arc gets its share
+                of them, rounded up, so 32 gives 8 segments for a right angle.
+            label: An optional physical-group name.
+
+        Returns:
+            The polyline with an arc at each rounded corner.
+
+        Raises:
+            GeometryError: If the points are not valid for a `Polyline`, a radius is negative or
+                does not fit between the neighbouring corners, the number of radii differs from
+                the number of points, the polyline turns straight back at a corner to round, or
+                ``segments_per_circle`` is not an integer of at least 3.
+            LabelError: If ``label`` is invalid.
+
+        Examples:
+            >>> bar = Polyline.rounded([(0, 0), (0, 2), (3, 2)], [0, 0.2, 0])
+            >>> len(bar.points)
+            11
+        """
+        vertices = _normalize_point_sequence(points, cls.__name__)
+        _validate_polyline(vertices)
+        if (
+            isinstance(segments_per_circle, bool)
+            or not isinstance(segments_per_circle, numbers.Integral)
+            or segments_per_circle < 3
+        ):
+            raise GeometryError(
+                f"segments_per_circle must be an integer of at least 3, got {segments_per_circle!r}"
+            )
+        each = _normalize_radii(radii, vertices)
+        return cls(_round_corners(vertices, each, int(segments_per_circle)), label=label)
+
     def __post_init__(self) -> None:
         _validate_polyline(self.points)
         Shape.__post_init__(self)
@@ -1272,6 +1326,98 @@ def _validate_polyline(points: tuple[Vec3, ...]) -> None:
             raise GeometryError("Polyline has consecutive identical points")
     if points[0] == points[-1] and len(set(points)) < 3:
         raise GeometryError("a closed Polyline requires at least 3 distinct points")
+
+
+def _normalize_radii(radii: float | Sequence[float], points: tuple[Vec3, ...]) -> list[float]:
+    """Return a radius for each point, 0 at the ends of an open polyline."""
+    closed = points[0] == points[-1]
+    if isinstance(radii, numbers.Real):
+        each = [_radius(radii, "radii")] * len(points)
+        if not closed:
+            each[0] = each[-1] = 0.0
+        return each
+    if isinstance(radii, (str, bytes)) or not isinstance(radii, (Sequence, np.ndarray)):
+        raise GeometryError("radii must be a number or a sequence with a number for each point")
+    each = [_radius(radius, f"radii[{index}]") for index, radius in enumerate(radii)]
+    if len(each) != len(points):
+        raise GeometryError(f"radii must have one entry for each of {len(points)} points")
+    if closed and each[0] != each[-1]:
+        raise GeometryError("the first and last radii of a closed Polyline must be equal")
+    if not closed and (each[0] or each[-1]):
+        raise GeometryError("the ends of an open Polyline have no corner, so their radii must be 0")
+    return each
+
+
+def _radius(value: object, name: str) -> float:
+    converted = _finite_float(value, name)
+    if converted < 0:
+        raise GeometryError(f"{name} must not be negative, got {value}")
+    return converted
+
+
+def _round_corners(
+    points: tuple[Vec3, ...], radii: list[float], segments_per_circle: int
+) -> list[Vec3]:
+    """Replace each corner that has a radius by points on its arc."""
+    tolerance = CONNECTIVITY_TOLERANCE * _bbox_diagonal(points)
+    closed = points[0] == points[-1]
+    ways = [(end - start).normalized() for start, end in pairwise(points)]
+    corners = range(len(ways)) if closed else range(1, len(ways))
+    arcs = {
+        # The way into the first corner of a closed polyline is its last one, at index -1.
+        index: _corner_arc(index, ways[index - 1], ways[index], radii[index], segments_per_circle)
+        for index in corners
+        if radii[index] and not _tangents_align(ways[index - 1], ways[index])
+    }
+    cuts = [arcs[index][0].length() if index in arcs else 0.0 for index in range(len(points))]
+    if closed:
+        cuts[-1] = cuts[0]
+    for index, (start, end) in enumerate(pairwise(points)):
+        length = (end - start).length()
+        if cuts[index] + cuts[index + 1] > length + tolerance:
+            raise GeometryError(
+                f"the radii do not fit between points {index} and {index + 1}: the arcs take "
+                f"{cuts[index] + cuts[index + 1]:g} of the length {length:g}"
+            )
+    rounded: list[Vec3] = []
+    for index, point in enumerate(points[:-1] if closed else points):
+        for offset in arcs.get(index, [Vec3(0.0, 0.0, 0.0)]):
+            vertex = point + offset
+            # One arc can start where the one before it ends.
+            if not rounded or (vertex - rounded[-1]).length() > tolerance:
+                rounded.append(vertex)
+    if closed:
+        if len(rounded) > 1 and (rounded[-1] - rounded[0]).length() <= tolerance:
+            rounded.pop()
+        rounded.append(rounded[0])
+    return rounded
+
+
+def _corner_arc(
+    index: int, before: Vec3, after: Vec3, radius: float, segments_per_circle: int
+) -> list[Vec3]:
+    """Return the points of the arc that rounds a corner, seen from the corner."""
+    axis = before.cross(after)
+    if axis.length() <= TANGENCY_TOLERANCE:
+        raise GeometryError(f"the Polyline turns straight back at point {index}, so it has no arc")
+    angle = math.atan2(axis.length(), before.dot(after))
+    inward = axis.normalized().cross(before)
+    # A share that is a whole number stays one, whatever rounding does to the angle.
+    count = max(1, math.ceil(angle / (2.0 * math.pi) * segments_per_circle - 1e-9))
+    cut = radius * math.tan(angle / 2.0)
+    offsets: list[Vec3] = []
+    for step in range(count + 1):
+        turned = angle * step / count
+        along = radius * math.sin(turned) - cut
+        across = radius * (1.0 - math.cos(turned))
+        offsets.append(
+            Vec3(
+                along * before.x + across * inward.x,
+                along * before.y + across * inward.y,
+                along * before.z + across * inward.z,
+            )
+        )
+    return offsets
 
 
 def _validate_polygon(points: tuple[Vec3, ...]) -> None:
