@@ -54,9 +54,9 @@ elements of a higher dimension, and shapes without a `Side` are meshed as before
 
 `source` is the shape that a side comes from, when that is not the operand itself. It gives access
 to the sides of the shapes in a `Union` or `Intersection`, the sides that a cut made, and names
-that an extrusion uses itself. A source is found by value. If the shape holds several equal ones,
-the side is the one of all of them; to get one, use something that differs, such as the
-`Translate` around it.
+that an extrusion uses itself. A source is found by value. If the
+shape holds several equal ones, the one nested least deeply is used, or all of them if they are
+equally deep. To get another one, use something around it that differs, such as its `Translate`.
 
 ## What booleans do to a side
 
@@ -91,6 +91,8 @@ Shapes can touch or overlap, so an entity can have several sides.
 ## Limits
 
 - Edges and corners of solids have no names. They are where two sides meet.
+- An equal shape that is nested deeper, and has nothing around it to name it by, has no names of
+  its own.
 - `Side` itself has no named sides.
 - Finding the sides of a boolean result costs one more boolean operation, whatever the number of
   sides, and one more for each boolean inside another shape. All sides of a wall with 8 openings

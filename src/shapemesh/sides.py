@@ -81,7 +81,8 @@ class Side(Shape):
         operand: The shape that has the side, usually one that is also passed to `build`.
         name: The name of the side; see `side_names`.
         source: The shape inside ``operand`` that the side comes from. If ``operand`` contains
-            equal shapes, the side is the one of all of them.
+            equal shapes, the side is the one of the shape that is nested least deeply, or of all
+            of those at that depth.
         label: An optional physical-group name.
 
     Raises:
@@ -290,6 +291,21 @@ def _default_operand(shape: Shape) -> Shape | None:
     return operands[0] if operands else None
 
 
+def _outermost(shape: Shape, source: Shape) -> tuple[Shape, ...]:
+    """The operands of ``shape`` that hold ``source`` least deeply, each once."""
+    depths = {operand: _depth(operand, source) for operand in _operands(shape)}
+    least = min((depth for depth in depths.values() if depth is not None), default=None)
+    return tuple(operand for operand, depth in depths.items() if depth == least is not None)
+
+
+def _depth(shape: Shape, source: Shape) -> int | None:
+    """How deeply ``source`` is nested in ``shape``, or ``None`` if it is not in there."""
+    if shape == source:
+        return 0
+    depths = [_depth(operand, source) for operand in _operands(shape)]
+    return min((depth + 1 for depth in depths if depth is not None), default=None)
+
+
 def _walk(shape: Shape) -> Iterator[Shape]:
     yield shape
     for operand in _operands(shape):
@@ -319,7 +335,7 @@ def realize_sides(
         entities.
     """
     asked = {side: (side.source, side.name) for side in sides}
-    found = _realize_in(gmsh, shape, set(asked.values()), realized)
+    found = _realize_in(gmsh, shape, dict.fromkeys(asked.values()), realized)
     return {side: found[ask] for side, ask in asked.items()}
 
 
@@ -328,14 +344,14 @@ type _Ask = tuple[Shape | None, str]
 
 
 def _realize_in(
-    gmsh: Any, shape: Shape, asked: set[_Ask], realized: list[tuple[int, int]] | None = None
+    gmsh: Any, shape: Shape, asked: Iterable[_Ask], realized: list[tuple[int, int]] | None = None
 ) -> dict[_Ask, list[tuple[int, int]]]:
     """Realize all the asked sides together, because a boolean operation is slow."""
     found: dict[_Ask, list[tuple[int, int]]] = {ask: [] for ask in asked}
     own = _own_names(shape)
     inner = _default_operand(shape)
     below: dict[Shape, dict[_Ask, list[_Ask]]] = {}
-    for ask in sorted(asked, key=lambda ask: ask[1]):
+    for ask in found:
         source, name = ask
         if source is None or source == shape:
             if name in own:
@@ -343,12 +359,11 @@ def _realize_in(
             elif inner is not None:
                 below.setdefault(inner, {}).setdefault((None, name), []).append(ask)
         else:
-            for operand in dict.fromkeys(_operands(shape)):
-                if source in _walk(operand):
-                    below.setdefault(operand, {}).setdefault(ask, []).append(ask)
+            for operand in _outermost(shape, source):
+                below.setdefault(operand, {}).setdefault(ask, []).append(ask)
     passed: dict[_Ask, list[tuple[int, int]]] = {}
     for operand, asks in below.items():
-        for ask, dimtags in _realize_in(gmsh, operand, set(asks)).items():
+        for ask, dimtags in _realize_in(gmsh, operand, asks).items():
             for origin in asks[ask]:
                 passed.setdefault(origin, []).extend(dimtags)
     before = list(dict.fromkeys(dimtag for dimtags in passed.values() for dimtag in dimtags))

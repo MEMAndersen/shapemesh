@@ -1616,7 +1616,8 @@ class _Boolean(Shape):
     def _filter_result(self, dimtags: list[tuple[int, int]]) -> list[tuple[int, int]]:
         result = [d for d in dimtags if d[0] == self.dimension]
         if not result:
-            raise GeometryError(f"{type(self).__name__} produced an empty result")
+            label = "" if self.label is None else f" (label {self.label!r})"
+            raise GeometryError(f"{type(self).__name__}{label} produced an empty result")
         return result
 
 

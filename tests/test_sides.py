@@ -396,3 +396,21 @@ def test_overlapping_sides_of_a_union_stay_whole_when_extruded():
     for source in (left, right):
         entities = named.sides[Side(solid, "y_max", source=source)]
         np.testing.assert_allclose(_measure(named.mesh, entities), 2.0, rtol=RTOL)
+
+
+def test_source_is_the_least_nested_of_equal_shapes():
+    window = Rectangle((0.5, 0.5), 0.5, 0.5)
+    second, third = Translate(window, (1, 0)), Translate(window, (2, 0))
+    wall = Difference(WALL, window, second, third)
+    for source, x in ((window, 0.5), (second, 1.5), (third, 2.5)):
+        mesh, entities = _built(Side(wall, "x_min", source=source))
+        np.testing.assert_allclose(_box_of(mesh, entities), [(x, 0.5, 0), (x, 1, 0)], atol=1e-6)
+    named = build_sides(wall, SETTINGS)
+    assert all(len(dimtags) == 1 for dimtags in named.sides.values())
+    assert len(named.sides) == 16
+
+
+def test_empty_boolean_names_its_label():
+    part = Intersection(WALL, Rectangle((9, 9), 1, 1), label="bearing")
+    with pytest.raises(GeometryError, match=r"Intersection \(label 'bearing'\) produced an empty"):
+        build(part, SETTINGS)
