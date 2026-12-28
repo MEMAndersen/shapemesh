@@ -46,6 +46,7 @@ from shapemesh import (
     Rotate,
     Shape,
     ShapeFormatError,
+    Side,
     Sphere,
     Translate,
     Union,
@@ -90,6 +91,7 @@ def _one_of_each() -> list[Shape]:
         Extrude(Rectangle((0, 0), 1, 1), (0, 0, 2), label="ext"),
         Revolve(Rectangle((1, 0), 1, 1), math.pi, axis=(0, 1, 0)),
         ExtrudeAlong(Disk((0, 0, 0), 0.1), _guide(), label="bar"),
+        Side(Difference(box, Sphere((0, 0, 0), 0.5)), "surface", source=Sphere((0, 0, 0), 0.5)),
     ]
 
 

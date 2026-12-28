@@ -60,6 +60,8 @@ guide = Path(
 When a `Path` is used as an `ExtrudeAlong` guide, the path label is consumed as
 well; only the extrusion's own label survives.
 
+A label on part of a boundary goes on a [`Side`](sides.md) of the finished shape.
+
 ## Label rules
 
 - Labels are stripped of surrounding whitespace (a `UserWarning` is emitted when

@@ -1,6 +1,7 @@
 # Documentation
 
 - [Labels and physical groups](labels.md)
+- [Named sides](sides.md)
 - [Saving shapes](serialization.md)
 - [Thread safety](threading.md)
 - [Gmsh version policy](version-policy.md)

@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from .builder import build
+from .builder import SideMesh, build, build_sides
 from .embedding import (
     PointHost,
     PointHosts,
@@ -79,6 +79,7 @@ from .shapes import (
     Vec3Like,
 )
 from .shapes_io import load_shapes, save_shapes, shapes_from_dict, shapes_to_dict
+from .sides import Side, SideDirection, side_names, sides_of
 
 # Hatchling reads this value; keep it as the single source of truth.
 __version__ = "0.4.0"
@@ -128,6 +129,9 @@ __all__ = [
     "Shape",
     "ShapeFormatError",
     "ShapeMeshError",
+    "Side",
+    "SideDirection",
+    "SideMesh",
     "Sphere",
     "Translate",
     "TypeBlockView",
@@ -135,10 +139,13 @@ __all__ = [
     "Vec3",
     "Vec3Like",
     "build",
+    "build_sides",
     "load_shapes",
     "locate_points",
     "save_shapes",
     "segment_polylines",
     "shapes_from_dict",
     "shapes_to_dict",
+    "side_names",
+    "sides_of",
 ]

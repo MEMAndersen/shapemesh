@@ -35,8 +35,11 @@ embedding the graph in a larger document.
   a hand-edited or GUI-edited file they can be any mix of letters, digits, `_` and `-`.
   Each node has a `type` (the class name) and every
   dataclass field of that shape. Vectors are `[x, y, z]` lists.
-- Child shapes (`operand`, `guide`, `operands`, `segments`) are given by id.
+- Child shapes (`operand`, `guide`, `source`, `operands`, `segments`) are given by id. The
+  `source` of a `Side` can be `null`.
   The order of the nodes does not matter. Missing ids and circles are errors.
+- The `part` of a `Side` is `null` or a list with a `[from, to]` pair for each direction, also when
+  there is only one: `[[0.2, 0.6]]`. `to` can be `null`. A bare `[0.2, 0.6]` is an error.
 - Ids stay valid when nodes are added or removed, so another program can edit the
   document and point into it, e.g. with the JSON Pointer `/nodes/n1/dx`. They are not
   part of a `Shape`: loading drops them, and saving shapes numbers them again.

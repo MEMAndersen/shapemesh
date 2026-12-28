@@ -65,6 +65,7 @@ from .shapes import (
     Union,
     Vec3,
 )
+from .sides import Side
 
 __all__ = [
     "FORMAT_NAME",
@@ -107,12 +108,14 @@ _SHAPE_TYPES: dict[str, type[Shape]] = {
         Extrude,
         Revolve,
         ExtrudeAlong,
+        Side,
     )
 }
 
 # Fields that hold child shapes. Every other field is plain data that the
 # shape constructors coerce and validate themselves.
 _REF_FIELDS = frozenset({"operand", "guide"})
+_OPTIONAL_REF_FIELDS = frozenset({"source"})
 _REF_SEQUENCE_FIELDS = frozenset({"operands", "segments"})
 
 # Ids are plain words, so they can be used in paths such as JSON Pointers unescaped.
@@ -292,7 +295,7 @@ def _node_refs(node_id: str, node: object, nodes: Mapping[str, Any]) -> list[str
 
     def refs() -> Iterator[str]:
         for key, value in content.items():
-            if key in _REF_FIELDS:
+            if key in _REF_FIELDS or (key in _OPTIONAL_REF_FIELDS and value is not None):
                 yield _check_ref(value, nodes, f"{where}.{key}")
             elif key in _REF_SEQUENCE_FIELDS:
                 if not isinstance(value, list):
@@ -312,9 +315,16 @@ def _decode_node(node_id: str, node: object, done: Mapping[str, Shape]) -> Shape
             continue
         if key in _REF_FIELDS:
             kwargs[key] = done[value]
+        elif key in _OPTIONAL_REF_FIELDS:
+            kwargs[key] = None if value is None else done[value]
         elif key in _REF_SEQUENCE_FIELDS:
             kwargs[key] = tuple(done[ref] for ref in value)
-        elif key == "points" and isinstance(value, list):
+        elif key == "part" and value is not None:
+            # The constructor also takes a single pair, but a file has one form only.
+            if not isinstance(value, list) or not all(isinstance(pair, list) for pair in value):
+                raise ShapeFormatError(f"{where}.part: expected a list of [from, to] pairs")
+            kwargs[key] = value
+        elif key in ("points", "side_names") and isinstance(value, list):
             kwargs[key] = tuple(value)
         else:
             kwargs[key] = value

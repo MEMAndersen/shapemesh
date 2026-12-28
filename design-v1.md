@@ -37,7 +37,7 @@ The design keeps the useful part of the Rust pipeline while dropping the Rust FF
 - MSH 2.2 read/write
 - Binary MSH
 - Mesh mutation methods
-- Entity/face-level labels
+- Names for the edges and corners of solids
 - Detailed mesh size control (per-shape sizes, min/max bounds, curvature-based refinement)
 
 ## 4. Locked decisions
@@ -52,6 +52,7 @@ The design keeps the useful part of the Rust pipeline while dropping the Rust FF
 | Labels | Merge duplicate `(label, dim)` | Matches Gmsh physical groups and multi-entity groups |
 | Overlaps | Fragment remap | A shared fragment entity can belong to multiple label groups |
 | Operation labels | Operand labels consumed by booleans, transforms, and extrusions; result label survives | Rust parity for booleans and explicit root semantics for transforms |
+| Sides | `Side(operand, name, source=None)` is a shape of its own, found from how the operand was made | Labels, fragment and saving work unchanged; names do not depend on Gmsh tags or on coordinates |
 | Build | Required settings; single shape or sequence | Explicitness |
 | Mesh | Hybrid; numpy required | Performance; zero-copy views |
 | Node model | Global `NodeTable` plus optional entity tags | MSH4 writer needs blocks; global view needs coords |
@@ -83,6 +84,7 @@ shapemesh/
 │       ├── mesh.py        # Mesh + MSH 4.1 reader/writer
 │       ├── embedding.py   # point location and polyline segmentation in host elements
 │       ├── builder.py
+│       ├── sides.py       # named sides of shapes
 │       ├── shapes_io.py   # JSON save/load of shape graphs
 │       └── errors.py
 └── tests/
@@ -92,6 +94,7 @@ shapemesh/
     ├── test_shapes_io.py
     ├── test_primitives.py
     ├── test_booleans.py
+    ├── test_sides.py
     ├── test_transforms.py
     ├── test_extrusions.py
     ├── test_pipeline.py
@@ -115,7 +118,7 @@ Circle(center, radius, *, normal=(0, 0, 1), label=None)  # 1D curve; any plane
 CircleArc(center, start, angle, *, normal=(0, 0, 1), label=None)  # signed sweep
 Path(*segments, label=None)                 # variadic or one sequence; Line/CircleArc
 Ellipse(center, rx, ry, *, normal=(0, 0, 1), x_axis=None, label=None)
-Polygon(points, *, label=None)              # any plane
+Polygon(points, *, side_names=None, label=None)  # any plane
 Rectangle(origin, dx, dy, *, label=None)    # axis-aligned; any constant z
 Disk(center, radius, *, normal=(0, 0, 1), label=None)    # 2D filled circle
 EllipticalDisk(center, rx, ry, *, normal=(0, 0, 1), x_axis=None, label=None)
@@ -130,6 +133,7 @@ Rotate(operand, angle, *, pivot=(0, 0, 0), axis=(0, 0, 1), label=None)
 Extrude(operand, offset, *, label=None)
 Revolve(operand, angle, *, pivot=(0, 0, 0), axis=(0, 0, 1), label=None)
 ExtrudeAlong(operand, guide, *, label=None)
+Side(operand, name, *, source=None, part=None, label=None)  # one dimension below operand
 ```
 
 Rules:
@@ -301,6 +305,16 @@ groups: dict[tuple[str, int], set[tuple[int, int]]] = {}
   - Dedupe within a label.
   - Never dedupe across labels.
 - "Deterministic" (§2) applies to the label → entity-set mapping (names are stable); Gmsh-assigned physical-group tag integers are not guaranteed stable across runs, so tests assert names, not tags.
+
+### 7.2a Named sides
+
+- A `Side` names a part of the boundary by the shape that made it. `docs/sides.md` lists the names and rules.
+- A side is realized as geometry of its own, coincident with the boundary, and `fragment` joins the two. Transforms and extrusions are applied to the side as to the shape. For a boolean, the side is intersected with the boundary of the result.
+- All sides of one shape are realized together, with a single intersection for each boolean, because each call to Gmsh is slow. If the shape itself is built too, Gmsh gives its boundary and the boolean is not repeated.
+- No side depends on Gmsh tags, on the order of faces, or on comparing coordinates, except that the caps of a `Cylinder` are told apart by which end is nearer.
+- `part` is measured on the side before cuts. It is applied where the side is made, so it goes through the same transforms and booleans as the whole side.
+- `Side.directions` and `Side.point_at` say where a side starts and runs, without Gmsh. The geometry of a part made by a primitive comes from the same layout, so the two agree.
+- `build_sides` realizes every side of the shapes next to them and returns the entities of each with the mesh. It adds no physical groups.
 
 ### 7.3 Mesh structures
 
@@ -509,7 +523,7 @@ validate shapes, labels, booleans
 acquire process-wide RLock
 initialize gmsh if needed
 new model; apply settings
-realize shapes/booleans -> live entities + (label, dim) -> [dimtags]
+realize shapes/booleans/sides -> live entities + (label, dim) -> [dimtags]
 occ.synchronize()
 if len(live) > 1: fragment(live, []) -> remap labels, filter by dim
 occ.synchronize()
@@ -761,7 +775,7 @@ Build two overlapping labeled boxes, write 4.1, reopen with Gmsh, then reopen wi
 - Binary MSH
 - meshio bridge
 - Mesh mutation: filter/renumber
-- Entity/face-level labels
+- Names for the edges and corners of solids
 - Detailed mesh size control (per-shape sizes, min/max bounds, curvature-based refinement)
 
 ## 17. Open items and assumptions
