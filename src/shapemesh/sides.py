@@ -30,7 +30,7 @@ be split, shortened or gone.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,10 +151,7 @@ class Side(Shape):
         return self.operand.dimension - 1
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
-        realizer = SideRealizer(gmsh)
-        dimtags = realizer.realize(self)
-        realizer.close()
-        return self._check_left(dimtags)
+        return self._check_left(realize_sides(gmsh, self.operand, [self])[self])
 
     def _check_left(self, dimtags: list[tuple[int, int]]) -> list[tuple[int, int]]:
         """Return the entities of the side, or raise if there are none."""
@@ -302,62 +299,114 @@ def _walk(shape: Shape) -> Iterator[Shape]:
 # -- geometry -----------------------------------------------------------------
 
 
-class SideRealizer:
-    """Realizes sides as OCC entities of their own.
+def realize_sides(
+    gmsh: Any,
+    shape: Shape,
+    sides: Iterable[Side],
+    realized: list[tuple[int, int]] | None = None,
+) -> dict[Side, list[tuple[int, int]]]:
+    """Realize sides of ``shape`` as OCC entities of their own.
 
-    It keeps the boundary of each boolean operation until `close`, so the sides of a shape with
-    many cuts do not repeat the cutting.
+    Args:
+        gmsh: The Gmsh module.
+        shape: The operand of all the sides.
+        sides: The sides to realize.
+        realized: The entities of ``shape`` if it is realized already. Its boundary is then taken
+            from them, and they are left as they are.
+
+    Returns:
+        The entities of each side; none if nothing is left of it. Sides that coincide can share
+        entities.
     """
+    asked = {side: (side.source, side.name) for side in sides}
+    found = _realize_in(gmsh, shape, set(asked.values()), realized)
+    return {side: found[ask] for side, ask in asked.items()}
 
-    def __init__(self, gmsh: Any) -> None:
-        self._gmsh = gmsh
-        self._boundaries: dict[Shape, list[tuple[int, int]]] = {}
 
-    def realize(self, side: Side) -> list[tuple[int, int]]:
-        """Realize a side and return its entities; empty if nothing is left of it."""
-        return self._realize_in(side.operand, side.source, side.name)
+# What is asked of a shape: the side with this name of a source inside it, or of itself if None.
+type _Ask = tuple[Shape | None, str]
 
-    def close(self) -> None:
-        """Remove the boundaries that were kept."""
-        for dimtags in self._boundaries.values():
-            self._gmsh.model.occ.remove(dimtags, recursive=True)
-        self._boundaries.clear()
 
-    def _realize_in(self, shape: Shape, source: Shape | None, name: str) -> list[tuple[int, int]]:
-        """Realize the side ``name`` of ``source`` inside ``shape``, or of ``shape`` if ``None``."""
-        if source is None or shape == source:
-            if name in _own_names(shape):
-                return _own_side(self._gmsh, shape, name)
-            source = None
-            inner = _default_operand(shape)
-            operands = () if inner is None else (inner,)
+def _realize_in(
+    gmsh: Any, shape: Shape, asked: set[_Ask], realized: list[tuple[int, int]] | None = None
+) -> dict[_Ask, list[tuple[int, int]]]:
+    """Realize all the asked sides together, because a boolean operation is slow."""
+    found: dict[_Ask, list[tuple[int, int]]] = {ask: [] for ask in asked}
+    own = _own_names(shape)
+    inner = _default_operand(shape)
+    below: dict[Shape, dict[_Ask, list[_Ask]]] = {}
+    for ask in sorted(asked, key=lambda ask: ask[1]):
+        source, name = ask
+        if source is None or source == shape:
+            if name in own:
+                found[ask] = _own_side(gmsh, shape, name)
+            elif inner is not None:
+                below.setdefault(inner, {}).setdefault((None, name), []).append(ask)
         else:
-            operands = tuple(part for part in _operands(shape) if source in _walk(part))
-        sides = [
-            dimtag
-            for part in dict.fromkeys(operands)
-            for dimtag in self._realize_in(part, source, name)
-        ]
-        return self._apply(shape, sides) if sides else []
+            for operand in dict.fromkeys(_operands(shape)):
+                if source in _walk(operand):
+                    below.setdefault(operand, {}).setdefault(ask, []).append(ask)
+    passed: dict[_Ask, list[tuple[int, int]]] = {}
+    for operand, asks in below.items():
+        for ask, dimtags in _realize_in(gmsh, operand, set(asks)).items():
+            for origin in asks[ask]:
+                passed.setdefault(origin, []).extend(dimtags)
+    before = list(dict.fromkeys(dimtag for dimtags in passed.values() for dimtag in dimtags))
+    after = _apply(gmsh, shape, before, realized) if before else {}
+    for ask, dimtags in passed.items():
+        found[ask] = list(dict.fromkeys(new for old in dimtags for new in after[old]))
+    return found
 
-    def _apply(self, shape: Shape, sides: list[tuple[int, int]]) -> list[tuple[int, int]]:
-        """Do to sides of its operands what ``shape`` does to the operands."""
-        match shape:
-            case Translate() | Rotate():
-                return shape._move(self._gmsh, sides)
-            case Extrude() | Revolve() | ExtrudeAlong():
-                try:
-                    return shape._sweep(self._gmsh, sides)
-                except GeometryError:
-                    # An edge on the axis of a revolution sweeps no area.
-                    self._gmsh.model.occ.remove(sides, recursive=True)
-                    return []
-            case Union() | Intersection() | Difference():
-                if shape not in self._boundaries:
-                    self._boundaries[shape] = _boundary(self._gmsh, shape)
-                return _common(self._gmsh, sides, self._boundaries[shape])
-            case _:
-                raise AssertionError(f"{type(shape).__name__} has no operands")
+
+def _apply(
+    gmsh: Any,
+    shape: Shape,
+    sides: list[tuple[int, int]],
+    realized: list[tuple[int, int]] | None,
+) -> dict[tuple[int, int], list[tuple[int, int]]]:
+    """Do to sides of its operands what ``shape`` does to the operands."""
+    match shape:
+        case Translate() | Rotate():
+            shape._move(gmsh, sides)
+            return {side: [side] for side in sides}
+        case Extrude() | Revolve() | ExtrudeAlong():
+            return {side: _sweep_side(gmsh, shape, side) for side in sides}
+        case Union() | Intersection() | Difference():
+            boundary = (
+                _boundary(gmsh, shape) if realized is None else _copy_boundary(gmsh, realized)
+            )
+            return _common(gmsh, sides, boundary)
+        case _:
+            raise AssertionError(f"{type(shape).__name__} has no operands")
+
+
+def _sweep_side(
+    gmsh: Any, shape: Extrude | Revolve | ExtrudeAlong, side: tuple[int, int]
+) -> list[tuple[int, int]]:
+    try:
+        return shape._sweep(gmsh, [side])
+    except GeometryError:
+        # An edge on the axis of a revolution sweeps no area.
+        gmsh.model.occ.remove([side], recursive=True)
+        return []
+
+
+def _common(
+    gmsh: Any, sides: list[tuple[int, int]], boundary: list[tuple[int, int]]
+) -> dict[tuple[int, int], list[tuple[int, int]]]:
+    """Return the parts of each side that lie on ``boundary``, consuming both."""
+    occ = gmsh.model.occ
+    if not boundary:
+        occ.remove(sides, recursive=True)
+        return {side: [] for side in sides}
+    result, pieces = occ.intersect(sides, boundary, removeObject=True, removeTool=True)
+    dimension = sides[0][0]
+    # Where the two only cross or touch, they share something of a lower dimension.
+    occ.remove([dimtag for dimtag in result if dimtag[0] != dimension], recursive=True)
+    return {
+        side: [piece for piece in parts if piece[0] == dimension]
+        for side, parts in zip(sides, pieces[: len(sides)], strict=True)
+    }
 
 
 def _own_side(gmsh: Any, shape: Shape, name: str) -> list[tuple[int, int]]:
@@ -427,12 +476,16 @@ def _boundary(gmsh: Any, shape: Shape) -> list[tuple[int, int]]:
 
 def _detach_boundary(gmsh: Any, dimtags: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """Return a copy of the outer boundary of realized entities, and remove those."""
-    occ = gmsh.model.occ
-    occ.synchronize()
-    boundary = gmsh.model.getBoundary(dimtags, combined=True, oriented=False, recursive=False)
-    copies = occ.copy(boundary) if boundary else []
-    occ.remove(dimtags, recursive=True)
+    copies = _copy_boundary(gmsh, dimtags)
+    gmsh.model.occ.remove(dimtags, recursive=True)
     return copies
+
+
+def _copy_boundary(gmsh: Any, dimtags: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return a copy of the outer boundary of realized entities."""
+    gmsh.model.occ.synchronize()
+    boundary = gmsh.model.getBoundary(dimtags, combined=True, oriented=False, recursive=False)
+    return gmsh.model.occ.copy(boundary) if boundary else []
 
 
 def _faces_of(gmsh: Any, shape: Shape, keep: Callable[[str, Vec3], bool]) -> list[tuple[int, int]]:
@@ -445,21 +498,6 @@ def _faces_of(gmsh: Any, shape: Shape, keep: Callable[[str, Vec3], bool]) -> lis
     ]
     occ.remove([face for face in faces if face not in kept], recursive=True)
     return kept
-
-
-def _common(
-    gmsh: Any, sides: list[tuple[int, int]], boundary: list[tuple[int, int]]
-) -> list[tuple[int, int]]:
-    """Return the parts of ``sides``, which are consumed, that lie on ``boundary``."""
-    occ = gmsh.model.occ
-    if not boundary:
-        occ.remove(sides, recursive=True)
-        return []
-    result, _ = occ.intersect(sides, occ.copy(boundary), removeObject=True, removeTool=True)
-    dimension = sides[0][0]
-    # Where the two only cross or touch, they share something of a lower dimension.
-    occ.remove([dimtag for dimtag in result if dimtag[0] != dimension], recursive=True)
-    return [dimtag for dimtag in result if dimtag[0] == dimension]
 
 
 def _pipe_end(gmsh: Any, shape: ExtrudeAlong) -> list[tuple[int, int]]:

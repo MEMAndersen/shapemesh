@@ -47,7 +47,7 @@ from .mesh import (
 )
 from .settings import MeshSettings
 from .shapes import Shape
-from .sides import Side, SideRealizer, sides_of
+from .sides import Side, realize_sides, sides_of
 
 __all__ = ["SideMesh", "build", "build_sides"]
 
@@ -281,22 +281,28 @@ def _build_mesh(
     occ = gmsh.model.occ
     label_map: dict[tuple[str, int], set[tuple[int, int]]] = {}
     live: list[tuple[int, int]] = []
-    realizer = SideRealizer(gmsh)
-    for shape in shapes:
-        if isinstance(shape, Side):
-            dimtags = shape._check_left(realizer.realize(shape))
-        else:
-            dimtags = shape._realize(gmsh)
+    realized = {
+        index: shape._realize(gmsh)
+        for index, shape in enumerate(shapes)
+        if not isinstance(shape, Side)
+    }
+    # The boundaries of the shapes are there now, so their sides can use them.
+    first = {shapes[index]: dimtags for index, dimtags in reversed(realized.items())}
+    by_operand: dict[Shape, list[Side]] = {}
+    for side in (*(shape for shape in shapes if isinstance(shape, Side)), *sides):
+        by_operand.setdefault(side.operand, []).append(side)
+    found: dict[Side, list[tuple[int, int]]] = {}
+    for operand, its_sides in by_operand.items():
+        found |= realize_sides(gmsh, operand, its_sides, first.get(operand))
+
+    for index, shape in enumerate(shapes):
+        dimtags = shape._check_left(found[shape]) if isinstance(shape, Side) else realized[index]
         live.extend(dimtags)
         if shape.label is not None:
             label_map.setdefault((shape.label, shape.dimension), set()).update(dimtags)
-
-    side_map: dict[Side, set[tuple[int, int]]] = {}
-    for side in sides:
-        dimtags = realizer.realize(side)
-        live.extend(dimtags)
-        side_map[side] = set(dimtags)
-    realizer.close()
+    side_map = {side: set(found[side]) for side in sides}
+    # Sides that coincide share entities.
+    live = list(dict.fromkeys(live + [dimtag for side in sides for dimtag in found[side]]))
 
     occ.synchronize()
     if len(live) > 1:
@@ -312,8 +318,8 @@ def _build_mesh(
     gmsh.model.mesh.generate(max(dim, 1))
     if settings.optimize and not (dim == 0 and settings.order > 1):
         gmsh.model.mesh.optimize("" if settings.order == 1 else "HighOrder")
-    found = {side: tuple(sorted(dimtags)) for side, dimtags in side_map.items()}
-    return _read_mesh(gmsh, groups), found
+    sides_out = {side: tuple(sorted(dimtags)) for side, dimtags in side_map.items()}
+    return _read_mesh(gmsh, groups), sides_out
 
 
 def _fragment(

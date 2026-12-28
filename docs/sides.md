@@ -92,5 +92,6 @@ Shapes can touch or overlap, so an entity can have several sides.
 
 - Edges and corners of solids have no names. They are where two sides meet.
 - `Side` itself has no named sides.
-- A boolean operation is repeated once to find its sides, and each side is compared with the
-  whole boundary. Finding all sides of a wall with 8 openings takes about 2 seconds.
+- Finding the sides of a boolean result costs one more boolean operation, whatever the number of
+  sides, and one more for each boolean inside another shape. All sides of a wall with 8 openings
+  take about 0.1 seconds, and with 40 openings about 2.

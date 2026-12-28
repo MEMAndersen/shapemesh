@@ -310,6 +310,7 @@ groups: dict[tuple[str, int], set[tuple[int, int]]] = {}
 
 - A `Side` names a part of the boundary by the shape that made it. `docs/sides.md` lists the names and rules.
 - A side is realized as geometry of its own, coincident with the boundary, and `fragment` joins the two. Transforms and extrusions are applied to the side as to the shape. For a boolean, the side is intersected with the boundary of the result.
+- All sides of one shape are realized together, with a single intersection for each boolean, because each call to Gmsh is slow. If the shape itself is built too, Gmsh gives its boundary and the boolean is not repeated.
 - No side depends on Gmsh tags, on the order of faces, or on comparing coordinates, except that the caps of a `Cylinder` are told apart by which end is nearer.
 - `build_sides` realizes every side of the shapes next to them and returns the entities of each with the mesh. It adds no physical groups.
 

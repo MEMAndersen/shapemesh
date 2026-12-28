@@ -18,6 +18,7 @@
 import dataclasses
 import math
 
+import gmsh
 import numpy as np
 import pytest
 
@@ -338,3 +339,40 @@ def test_sides_survive_saving(tmp_path):
 def test_sides_do_not_hide_build_errors():
     with pytest.raises((GeometryError, BuildError)):
         build([Side(WALL - Translate(WALL, (0, 0)), "y_max")], SETTINGS)
+
+
+def test_all_sides_take_one_intersection_and_no_second_cut(monkeypatch):
+    calls = []
+    for name in ("cut", "intersect"):
+        original = getattr(gmsh.model.occ, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(gmsh.model.occ, name, staticmethod(counted))
+    holes = [Disk((x, 1), 0.2) for x in (1, 2, 3)]
+    named = build_sides(Difference(WALL, *holes), SETTINGS)
+    assert all(named.sides.values())
+    assert calls == ["cut", "intersect"]
+
+
+def test_equal_sides_with_different_labels_and_order():
+    wall = WALL - Disk((2, 1), 0.3)
+    shapes = [Side(wall, "y_max", label="load"), wall, Side(wall, "y_max", label="top")]
+    mesh = build(shapes, SETTINGS)
+    entities = mesh.physical_group("load", 1).entities
+    assert entities == mesh.physical_group("top", 1).entities
+    np.testing.assert_allclose(_measure(mesh, entities), 4.0, rtol=RTOL)
+
+
+def test_overlapping_sides_of_a_union_stay_whole_when_extruded():
+    left, right = Rectangle((0, 0), 2, 1), Rectangle((1, 0), 2, 1)
+    solid = Extrude(left | right, (0, 0, 1))
+    for source in (left, right):
+        mesh, entities = _built(Side(solid, "y_max", source=source))
+        np.testing.assert_allclose(_measure(mesh, entities), 2.0, rtol=RTOL)
+    named = build_sides(solid, SETTINGS)
+    for source in (left, right):
+        entities = named.sides[Side(solid, "y_max", source=source)]
+        np.testing.assert_allclose(_measure(named.mesh, entities), 2.0, rtol=RTOL)
