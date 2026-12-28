@@ -319,6 +319,11 @@ def _decode_node(node_id: str, node: object, done: Mapping[str, Shape]) -> Shape
             kwargs[key] = None if value is None else done[value]
         elif key in _REF_SEQUENCE_FIELDS:
             kwargs[key] = tuple(done[ref] for ref in value)
+        elif key == "part" and value is not None:
+            # The constructor also takes a single pair, but a file has one form only.
+            if not isinstance(value, list) or not all(isinstance(pair, list) for pair in value):
+                raise ShapeFormatError(f"{where}.part: expected a list of [from, to] pairs")
+            kwargs[key] = value
         elif key in ("points", "side_names") and isinstance(value, list):
             kwargs[key] = tuple(value)
         else:

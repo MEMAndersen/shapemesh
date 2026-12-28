@@ -72,13 +72,32 @@ top is divided, and the part under the column belongs to both the wall and the c
 
 ## Part of a side
 
-Intersect a side with a shape of its dimension that lies on it:
+`part` is a pair `(from, to)`, measured from where the side starts. It follows the side when the
+shape is moved or its measures change. `to` can be `None` for the end of the side.
 
 ```python
-from shapemesh import Intersection, Line
-
-part = Intersection(Side(wall, "y_max"), Line((1, 2), (2.5, 2)), label="load")
+Side(wall, "y_max", part=(1, 2.5), label="load")
 ```
+
+A face has two directions, and `part` has a pair for each:
+
+| Side | Directions |
+|---|---|
+| Edge of a `Rectangle` | along x or y, from the lower corner |
+| Edge of a `Polygon` | from point `i` to the next one |
+| Face of a `Box` | the two axes of the face, in the order x, y, z |
+| `edge` of a `Disk` | angle in radians, from the local x-axis |
+| `side` of a `Cylinder` | angle in radians, then length from `start` |
+| Edge swept by `Extrude` | along the edge, then along the offset |
+| Edge swept by `Revolve` | along the edge, then angle in radians |
+| `start` and `end` of a swept `Rectangle` | x, then y, of the rectangle |
+
+- Measures are those of the side before cuts, so a cut does not move a part.
+- An angle can start below zero, so a part can go across the start.
+- A part that does not fit on the side raises `GeometryError`.
+- The other sides, such as the surface of a `Sphere`, the rim of an `EllipticalDisk` and what
+  `ExtrudeAlong` sweeps, have no parts. Intersect such a side with a shape of its dimension that
+  lies on it.
 
 ## From the mesh to a name
 

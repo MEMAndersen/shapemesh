@@ -30,10 +30,11 @@ be split, shortened or gone.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
+from .constants import CONNECTIVITY_TOLERANCE
 from .errors import GeometryError
 from .shapes import (
     Box,
@@ -60,9 +61,14 @@ from .shapes import (
     Translate,
     Union,
     Vec3,
+    _finite_float,
+    _plane_axes,
 )
 
-__all__ = ["Side", "side_names", "sides_of"]
+__all__ = ["Side", "SidePart", "side_names", "sides_of"]
+
+type SidePart = Sequence[float | None] | Sequence[Sequence[float | None]]
+"""A pair ``(from, to)``, or one for each direction of a side."""
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -83,12 +89,16 @@ class Side(Shape):
         source: The shape inside ``operand`` that the side comes from. If ``operand`` contains
             equal shapes, the side is the one of the shape that is nested least deeply, or of all
             of those at that depth.
+        part: The part of the side to use, or ``None`` for all of it. It is a pair ``(from, to)``
+            for each direction of the side, measured from where the side starts before any cuts,
+            or a single pair if there is one direction. ``to`` can be ``None`` for the end. See
+            ``docs/sides.md`` for the directions of each side.
         label: An optional physical-group name.
 
     Raises:
         GeometryError: If ``operand`` or ``source`` is not a shape, ``source`` is not part of
-            ``operand``, or there is no side with that name. If a boolean operation left nothing
-            of the side, `build` raises it.
+            ``operand``, there is no side with that name, or ``part`` does not fit on the side.
+            If a boolean operation left nothing of the side, `build` raises it.
         LabelError: If ``label`` is invalid.
 
     Examples:
@@ -96,11 +106,13 @@ class Side(Shape):
         >>> wall = Rectangle((0, 0), 4, 2) - hole
         >>> top = Side(wall, "y_max", label="top")
         >>> rim = Side(wall, "edge", source=hole, label="rim")
+        >>> bearing = Side(wall, "y_min", part=(0.2, 0.6), label="bearing")
     """
 
     operand: Shape
     name: str
     source: Shape | None
+    part: tuple[tuple[float, float | None], ...] | None
 
     def __init__(
         self,
@@ -108,12 +120,14 @@ class Side(Shape):
         name: str,
         *,
         source: Shape | None = None,
+        part: SidePart | None = None,
         label: str | None = None,
     ) -> None:
         object.__setattr__(self, "label", label)
         object.__setattr__(self, "operand", operand)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "source", source)
+        object.__setattr__(self, "part", part)
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -144,7 +158,36 @@ class Side(Shape):
                     "pass source to say which of its shapes the side comes from"
                 )
             raise GeometryError(f"{kind} has no named sides")
+        if self.part is not None:
+            object.__setattr__(self, "part", self._normalize_part(self.part))
         Shape.__post_init__(self)
+
+    def _normalize_part(self, part: object) -> tuple[tuple[float, float | None], ...]:
+        sizes = set(_sizes(self.operand, self.source, self.name))
+        if None in sizes:
+            raise GeometryError(f"the side {self.name!r} cannot be divided with part")
+        if len(sizes) > 1:
+            raise GeometryError(f"part is unclear, because the sides {self.name!r} differ in size")
+        (size,) = sizes
+        assert size is not None
+        if not size:
+            raise GeometryError(f"the side {self.name!r} is a point, so it has no parts")
+        if not isinstance(part, Sequence) or isinstance(part, (str, bytes)):
+            raise GeometryError("part must be a pair (from, to), or one for each direction")
+        given = cast("Sequence[object]", part)
+        if len(size) == len(given) - 1 == 1 and (
+            isinstance(given[0], str) or not isinstance(given[0], Sequence)
+        ):
+            given = (given,)
+        if len(given) != len(size):
+            raise GeometryError(
+                f"part needs {len(size)} pair(s) (from, to) for the side {self.name!r}, "
+                f"got {len(given)}"
+            )
+        return tuple(
+            _normalize_range(pair, extent, self.name)
+            for pair, extent in zip(given, size, strict=True)
+        )
 
     @property
     def dimension(self) -> int:
@@ -163,6 +206,30 @@ class Side(Shape):
                 f"nothing is left of the side {self.name!r} of the {type(origin).__name__}{label}"
             )
         return dimtags
+
+
+def _normalize_range(pair: object, extent: _Extent, name: str) -> tuple[float, float | None]:
+    if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)):
+        raise GeometryError(f"part must hold pairs (from, to), got {pair!r}")
+    ends = cast("Sequence[object]", pair)
+    if len(ends) != 2:
+        raise GeometryError(f"part must hold pairs (from, to), got {pair!r}")
+    start = _finite_float(ends[0], "the start of a part")
+    end = None if ends[1] is None else _finite_float(ends[1], "the end of a part")
+    last = extent.length if end is None else end
+    slack = CONNECTIVITY_TOLERANCE * extent.length
+    if last <= start:
+        raise GeometryError(f"a part of the side {name!r} must end after {start:g}, got {last:g}")
+    if extent.closed:
+        fits = last - start <= extent.length + slack
+    else:
+        fits = start >= -slack and last <= extent.length + slack
+    if not fits:
+        raise GeometryError(
+            f"the part from {start:g} to {last:g} is not on the side {name!r}, "
+            f"which is {extent.length:g} long"
+        )
+    return start, end
 
 
 def side_names(shape: Shape) -> tuple[str, ...]:
@@ -312,6 +379,74 @@ def _walk(shape: Shape) -> Iterator[Shape]:
         yield from _walk(operand)
 
 
+# -- sizes --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Extent:
+    """How far a side reaches in one direction: a length, or an angle in radians."""
+
+    length: float
+    closed: bool = False
+
+
+_AROUND = _Extent(2.0 * math.pi, closed=True)
+
+
+def _sizes(shape: Shape, source: Shape | None, name: str) -> Iterator[tuple[_Extent, ...] | None]:
+    """The size of a side before cuts, for each place it is at; ``None`` if it has no directions."""
+    if source is None or shape == source:
+        if name in _own_names(shape):
+            yield _own_size(shape, name)
+            return
+        source = None
+        inner = _default_operand(shape)
+        operands = () if inner is None else (inner,)
+    else:
+        operands = _outermost(shape, source)
+    for operand in operands:
+        for size in _sizes(operand, source, name):
+            match shape:
+                case Extrude(offset=offset) if size is not None:
+                    yield (*size, _Extent(offset.length()))
+                case Revolve(angle=angle) if size is not None:
+                    yield (*size, _AROUND if _full_turn(angle) else _Extent(abs(angle)))
+                case ExtrudeAlong():
+                    yield None
+                case _:
+                    yield size
+
+
+def _own_size(shape: Shape, name: str) -> tuple[_Extent, ...] | None:
+    match shape:
+        case Rectangle(dx=dx, dy=dy):
+            return (_Extent(dy if name[0] == "x" else dx),)
+        case Box(dx=dx, dy=dy, dz=dz):
+            return tuple(
+                _Extent(size)
+                for axis, size in zip("xyz", (dx, dy, dz), strict=True)
+                if axis != name[0]
+            )
+        case Polygon():
+            start, end = _polygon_edge(shape, name)
+            return (_Extent((end - start).length()),)
+        case Disk():
+            return (_AROUND,)
+        case Cylinder(start=start, end=end) if name == "side":
+            return (_AROUND, _Extent((end - start).length()))
+        case Line() | CircleArc() | Polyline() | Path():
+            return ()
+        case Extrude(operand=Rectangle(dx=dx, dy=dy)) | Revolve(operand=Rectangle(dx=dx, dy=dy)):
+            return (_Extent(dx), _Extent(dy))
+        case _:
+            return None
+
+
+def _polygon_edge(polygon: Polygon, name: str) -> tuple[Vec3, Vec3]:
+    index = _own_names(polygon).index(name)
+    return polygon.points[index], polygon.points[(index + 1) % len(polygon.points)]
+
+
 # -- geometry -----------------------------------------------------------------
 
 
@@ -334,13 +469,16 @@ def realize_sides(
         The entities of each side; none if nothing is left of it. Sides that coincide can share
         entities.
     """
-    asked = {side: (side.source, side.name) for side in sides}
+    asked = {side: (side.source, side.name, side.part) for side in sides}
     found = _realize_in(gmsh, shape, dict.fromkeys(asked.values()), realized)
     return {side: found[ask] for side, ask in asked.items()}
 
 
-# What is asked of a shape: the side with this name of a source inside it, or of itself if None.
-type _Ask = tuple[Shape | None, str]
+type _Part = tuple[tuple[float, float | None], ...]
+
+# What is asked of a shape: the side with this name of a source inside it, or of itself if None,
+# and the part of it.
+type _Ask = tuple[Shape | None, str, _Part | None]
 
 
 def _realize_in(
@@ -351,23 +489,31 @@ def _realize_in(
     own = _own_names(shape)
     inner = _default_operand(shape)
     below: dict[Shape, dict[_Ask, list[_Ask]]] = {}
+    sweeps = isinstance(shape, (Extrude, Revolve, ExtrudeAlong))
     for ask in found:
-        source, name = ask
+        source, name, part = ask
+        # The last direction of a swept side is that of the sweep.
+        inner_part = part[:-1] or None if part and sweeps else part
         if source is None or source == shape:
             if name in own:
-                found[ask] = _own_side(gmsh, shape, name)
+                found[ask] = _own_side(gmsh, shape, name, part)
             elif inner is not None:
-                below.setdefault(inner, {}).setdefault((None, name), []).append(ask)
+                below.setdefault(inner, {}).setdefault((None, name, inner_part), []).append(ask)
         else:
             for operand in _outermost(shape, source):
-                below.setdefault(operand, {}).setdefault(ask, []).append(ask)
+                asks = below.setdefault(operand, {})
+                asks.setdefault((source, name, inner_part), []).append(ask)
     passed: dict[_Ask, list[tuple[int, int]]] = {}
     for operand, asks in below.items():
         for ask, dimtags in _realize_in(gmsh, operand, asks).items():
             for origin in asks[ask]:
                 passed.setdefault(origin, []).extend(dimtags)
     before = list(dict.fromkeys(dimtag for dimtags in passed.values() for dimtag in dimtags))
-    after = _apply(gmsh, shape, before, realized) if before else {}
+    if not before:
+        return found
+    if isinstance(shape, (Extrude, Revolve, ExtrudeAlong)):
+        return found | _sweep_sides(gmsh, shape, passed)
+    after = _apply(gmsh, shape, before, realized)
     for ask, dimtags in passed.items():
         found[ask] = list(dict.fromkeys(new for old in dimtags for new in after[old]))
     return found
@@ -379,31 +525,80 @@ def _apply(
     sides: list[tuple[int, int]],
     realized: list[tuple[int, int]] | None,
 ) -> dict[tuple[int, int], list[tuple[int, int]]]:
-    """Do to sides of its operands what ``shape`` does to the operands."""
+    """Do to sides of its operands what a transform or boolean does to the operands."""
     match shape:
         case Translate() | Rotate():
             shape._move(gmsh, sides)
             return {side: [side] for side in sides}
-        case Extrude() | Revolve() | ExtrudeAlong():
-            return {side: _sweep_side(gmsh, shape, side) for side in sides}
         case Union() | Intersection() | Difference():
             boundary = (
                 _boundary(gmsh, shape) if realized is None else _copy_boundary(gmsh, realized)
             )
             return _common(gmsh, sides, boundary)
         case _:
-            raise AssertionError(f"{type(shape).__name__} has no operands")
+            raise AssertionError(f"{type(shape).__name__} does not keep the dimension")
+
+
+def _sweep_sides(
+    gmsh: Any,
+    shape: Extrude | Revolve | ExtrudeAlong,
+    passed: dict[_Ask, list[tuple[int, int]]],
+) -> dict[_Ask, list[tuple[int, int]]]:
+    """Sweep sides of the operand, each over its part of the way."""
+    occ = gmsh.model.occ
+    swept: dict[tuple[tuple[int, int], tuple[float, float | None] | None], list[tuple[int, int]]]
+    swept = {}
+    found: dict[_Ask, list[tuple[int, int]]] = {}
+    for ask, dimtags in passed.items():
+        part = ask[2]
+        reach = part[-1] if part else None
+        for side in dimtags:
+            if (side, reach) not in swept:
+                swept[side, reach] = _sweep_side(gmsh, shape, occ.copy([side]), reach)
+        found[ask] = list(dict.fromkeys(new for side in dimtags for new in swept[side, reach]))
+    occ.remove(list(dict.fromkeys(side for side, _ in swept)), recursive=True)
+    return found
 
 
 def _sweep_side(
-    gmsh: Any, shape: Extrude | Revolve | ExtrudeAlong, side: tuple[int, int]
+    gmsh: Any,
+    shape: Extrude | Revolve | ExtrudeAlong,
+    side: list[tuple[int, int]],
+    reach: tuple[float, float | None] | None,
 ) -> list[tuple[int, int]]:
+    sweep = shape
+    if reach is not None:
+        before, sweep = _part_of_sweep(shape, reach)
+        if before is not None:
+            before._move(gmsh, side)
     try:
-        return shape._sweep(gmsh, [side])
+        return sweep._sweep(gmsh, side)
     except GeometryError:
         # An edge on the axis of a revolution sweeps no area.
-        gmsh.model.occ.remove([side], recursive=True)
+        gmsh.model.occ.remove(side, recursive=True)
         return []
+
+
+def _part_of_sweep(
+    shape: Extrude | Revolve | ExtrudeAlong, reach: tuple[float, float | None]
+) -> tuple[Translate | Rotate | None, Extrude | Revolve]:
+    """The move to where a part of a sweep starts, and the sweep from there."""
+    start, end = reach
+    operand = shape.operand
+    if isinstance(shape, Extrude):
+        way = shape.offset.normalized()
+        length = shape.offset.length() if end is None else end
+        before = Translate(operand, _scaled(way, start)) if start else None
+        return before, Extrude(operand, _scaled(way, length - start))
+    assert isinstance(shape, Revolve)
+    sign = math.copysign(1.0, shape.angle)
+    angle = abs(shape.angle) if end is None else end
+    turned = Rotate(operand, sign * start, pivot=shape.pivot, axis=shape.axis) if start else None
+    return turned, Revolve(operand, sign * (angle - start), pivot=shape.pivot, axis=shape.axis)
+
+
+def _scaled(vector: Vec3, factor: float) -> Vec3:
+    return Vec3(vector.x * factor, vector.y * factor, vector.z * factor)
 
 
 def _common(
@@ -428,8 +623,12 @@ def _common(
     }
 
 
-def _own_side(gmsh: Any, shape: Shape, name: str) -> list[tuple[int, int]]:
-    """Realize a side that ``shape`` makes itself."""
+def _own_side(
+    gmsh: Any, shape: Shape, name: str, part: _Part | None = None
+) -> list[tuple[int, int]]:
+    """Realize a side that ``shape`` makes itself, or a part of it."""
+    if part is not None:
+        return _own_part(shape, name, part)._realize(gmsh)
     match shape:
         case Rectangle(origin=o, dx=dx, dy=dy):
             corners = [o, o + Vec3(dx, 0), o + Vec3(dx, dy), o + Vec3(0, dy)]
@@ -437,9 +636,8 @@ def _own_side(gmsh: Any, shape: Shape, name: str) -> list[tuple[int, int]]:
             return Line(corners[first], corners[(first + 1) % 4])._realize(gmsh)
         case Box():
             return Polygon(_box_face(shape, name))._realize(gmsh)
-        case Polygon(points=points):
-            index = _own_names(shape).index(name)
-            return Line(points[index], points[(index + 1) % len(points)])._realize(gmsh)
+        case Polygon():
+            return Line(*_polygon_edge(shape, name))._realize(gmsh)
         case Disk(center=center, radius=radius, normal=normal):
             return Circle(center, radius, normal=normal)._realize(gmsh)
         case EllipticalDisk(center=center, rx=rx, ry=ry, normal=normal, x_axis=x_axis):
@@ -471,6 +669,67 @@ def _own_side(gmsh: Any, shape: Shape, name: str) -> list[tuple[int, int]]:
             return _pipe_end(gmsh, shape)
         case _:
             raise AssertionError(f"{type(shape).__name__} makes no sides")
+
+
+def _own_part(shape: Shape, name: str, part: _Part) -> Shape:
+    """The part of a side that ``shape`` makes itself, as a shape."""
+    size = _own_size(shape, name)
+    assert size is not None
+    ranges = [
+        (start, extent.length if end is None else end)
+        for (start, end), extent in zip(part, size, strict=True)
+    ]
+    first, last = ranges[0]
+    match shape:
+        case Rectangle(origin=o, dx=dx, dy=dy):
+            corner = o + Vec3(dx if name == "x_max" else 0.0, dy if name == "y_max" else 0.0)
+            way = Vec3(0, 1) if name[0] == "x" else Vec3(1, 0)
+            return Line(corner + _scaled(way, first), corner + _scaled(way, last))
+        case Box():
+            corners = _box_face(shape, name)
+            # The corners go around the face, starting where both directions start.
+            ways = [(corners[1] - corners[0]).normalized(), (corners[3] - corners[0]).normalized()]
+            return Polygon(
+                [
+                    corners[0] + _scaled(ways[0], ranges[0][i]) + _scaled(ways[1], ranges[1][j])
+                    for i, j in ((0, 0), (1, 0), (1, 1), (0, 1))
+                ]
+            )
+        case Polygon():
+            start, end = _polygon_edge(shape, name)
+            way = (end - start).normalized()
+            return Line(start + _scaled(way, first), start + _scaled(way, last))
+        case Disk(center=center, radius=radius, normal=normal):
+            if math.isclose(last - first, 2.0 * math.pi):
+                return Circle(center, radius, normal=normal)
+            rim = _on_circle(center, radius, normal, first)
+            return CircleArc(center, rim, last - first, normal=normal)
+        case Cylinder(start=start, end=end, radius=radius):
+            axis = (end - start).normalized()
+            foot = _on_circle(start, radius, axis, first)
+            line = Line(foot + _scaled(axis, ranges[1][0]), foot + _scaled(axis, ranges[1][1]))
+            angle = min(last - first, 2.0 * math.pi)
+            return Revolve(line, angle, pivot=start, axis=axis)
+        case Extrude(operand=Rectangle() as area) | Revolve(operand=Rectangle() as area):
+            (x0, x1), (y0, y1) = ranges
+            cap = Rectangle(area.origin + Vec3(x0, y0), x1 - x0, y1 - y0)
+            if name == "start":
+                return cap
+            if isinstance(shape, Extrude):
+                return Translate(cap, shape.offset)
+            return Rotate(cap, shape.angle, pivot=shape.pivot, axis=shape.axis)
+        case _:
+            raise AssertionError(f"{type(shape).__name__} has no parts of {name!r}")
+
+
+def _on_circle(center: Vec3, radius: float, normal: Vec3, angle: float) -> Vec3:
+    """The point at an angle from the local x-axis of a circle."""
+    _, x_axis, y_axis = _plane_axes(normal, None)
+    return (
+        center
+        + _scaled(x_axis, radius * math.cos(angle))
+        + _scaled(y_axis, radius * math.sin(angle))
+    )
 
 
 def _box_face(box: Box, name: str) -> list[Vec3]:

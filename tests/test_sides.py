@@ -46,6 +46,7 @@ from shapemesh import (
     Rectangle,
     Revolve,
     Rotate,
+    ShapeFormatError,
     Side,
     Sphere,
     Translate,
@@ -54,6 +55,8 @@ from shapemesh import (
     build_sides,
     load_shapes,
     save_shapes,
+    shapes_from_dict,
+    shapes_to_dict,
     side_names,
     sides_of,
 )
@@ -398,6 +401,107 @@ def test_overlapping_sides_of_a_union_stay_whole_when_extruded():
         np.testing.assert_allclose(_measure(named.mesh, entities), 2.0, rtol=RTOL)
 
 
+SOLID = Extrude(WALL, (0, 0, 1))
+QUARTER = math.pi / 2
+
+
+@pytest.mark.parametrize(
+    ("shape", "name", "part", "low", "high"),
+    [
+        (WALL, "y_max", (1, 2.5), (1, 2, 0), (2.5, 2, 0)),
+        (WALL, "x_max", (0.5, None), (4, 0.5, 0), (4, 2, 0)),
+        (Polygon([(0, 0), (2, 0), (0, 1)]), "edge_2", (0, 0.25), (0, 0.75, 0), (0, 1, 0)),
+        (Translate(WALL, (10, 5)), "y_max", (1, 2.5), (11, 7, 0), (12.5, 7, 0)),
+        (Rotate(WALL, math.pi), "y_max", (1, 2.5), (-2.5, -2, 0), (-1, -2, 0)),
+        (BLOCK, "z_max", ((0.2, 0.7), (1, None)), (0.2, 1, 3), (0.7, 2, 3)),
+        (BLOCK, "y_min", ((0, None), (1, 2)), (0, 0, 1), (1, 0, 2)),
+        (Disk((0, 0), 1), "edge", (0, QUARTER), (0, 0, 0), (1, 1, 0)),
+        (Disk((0, 0), 1), "edge", (-QUARTER, 0), (0, -1, 0), (1, 0, 0)),
+        (Extrude(Disk((0, 0), 1), (0, 0, 4)), "edge", ((0, QUARTER), (1, 2)), (0, 0, 1), (1, 1, 2)),
+        (SOLID, "y_max", ((1, 2), (0.25, 0.5)), (1, 2, 0.25), (2, 2, 0.5)),
+        (SOLID, "end", ((1, 2), (0.5, 1.5)), (1, 0.5, 1), (2, 1.5, 1)),
+        (
+            Revolve(PROFILE, math.pi, axis=(0, 1, 0)),
+            "x_max",
+            ((0.5, 1), (0, QUARTER)),
+            (0, 0.5, -2),
+            (2, 1, 0),
+        ),
+        (
+            Revolve(PROFILE, -math.pi, axis=(0, 1, 0)),
+            "x_max",
+            ((0.5, 1), (QUARTER, None)),
+            (-2, 0.5, 0),
+            (0, 1, 2),
+        ),
+    ],
+)
+def test_part_is_measured_from_the_start_of_the_side(shape, name, part, low, high):
+    mesh, entities = _built(Side(shape, name, part=part))
+    np.testing.assert_allclose(_box_of(mesh, entities), [low, high], atol=1e-6)
+
+
+def test_part_of_a_cylinder_side():
+    side = Side(Cylinder((0, 0, 0), (0, 0, 2), 0.5), "side", part=((1, 2), (0.5, 1)))
+    mesh, entities = _built(side, MeshSettings(element_size=0.1))
+    np.testing.assert_allclose(_measure(mesh, entities), 0.25, rtol=CURVED_RTOL)
+    low, high = _box_of(mesh, entities)
+    np.testing.assert_allclose([low[2], high[2]], [0.5, 1], atol=1e-6)
+
+
+def test_part_follows_the_side_and_is_measured_before_cuts():
+    for width in (4, 6):
+        wall = Rectangle((width, 3), width, 2) - Rectangle((width - 1, 0), 2, 10)
+        mesh, entities = _built(Side(wall, "y_min", part=(0.5, 2)))
+        np.testing.assert_allclose(
+            _box_of(mesh, entities), [(width + 1, 3, 0), (width + 2, 3, 0)], atol=1e-6
+        )
+
+
+def test_part_and_whole_of_a_side_together():
+    hole = Disk((2, 1), 0.3)
+    solid = Extrude(WALL - hole, (0, 0, 1))
+    shapes = [
+        solid,
+        Side(solid, "y_max", label="all"),
+        Side(solid, "y_max", part=((1, 2), (0, 0.5)), label="low"),
+        Side(solid, "y_max", part=((1, 2), (0.5, 1)), label="high"),
+        Side(solid, "edge", source=hole, part=((0, QUARTER), (0, None)), label="rim"),
+    ]
+    mesh = build(shapes, MeshSettings(element_size=0.1))
+    areas = {
+        name: _measure(mesh, mesh.physical_group(name, 2).entities)
+        for name in ("all", "low", "high", "rim")
+    }
+    np.testing.assert_allclose(
+        [areas["all"], areas["low"], areas["high"]], [4, 0.5, 0.5], rtol=RTOL
+    )
+    np.testing.assert_allclose(areas["rim"], 0.3 * QUARTER, rtol=CURVED_RTOL)
+    assert len(mesh.entities(dim=3)) == 1
+
+
+@pytest.mark.parametrize(
+    ("shape", "name", "part", "message"),
+    [
+        (WALL, "y_max", (1, 5), "from 1 to 5 is not on the side 'y_max', which is 4 long"),
+        (WALL, "y_max", (-1, 1), "is not on the side"),
+        (WALL, "y_max", (2, 1), "must end after 2"),
+        (WALL, "y_max", (4, None), "must end after 4"),
+        (WALL, "y_max", ((0, 1), (0, 1)), r"needs 1 pair\(s\)"),
+        (BLOCK, "z_max", (0, 1), "must hold pairs"),
+        (BLOCK, "z_max", ((0, 1),), r"needs 2 pair\(s\)"),
+        (WALL, "y_max", 3, "must be a pair"),
+        (WALL, "y_max", ("a", 1), "real number"),
+        (Disk((0, 0), 1), "edge", (0, 7), "is not on the side"),
+        (Sphere((0, 0, 0), 1), "surface", ((0, 1), (0, 1)), "cannot be divided"),
+        (Line((0, 0), (1, 0)), "end", (0, 1), "is a point"),
+    ],
+)
+def test_invalid_parts(shape, name, part, message):
+    with pytest.raises(GeometryError, match=message):
+        Side(shape, name, part=part)
+
+
 def test_source_is_the_least_nested_of_equal_shapes():
     window = Rectangle((0.5, 0.5), 0.5, 0.5)
     second, third = Translate(window, (1, 0)), Translate(window, (2, 0))
@@ -410,7 +514,23 @@ def test_source_is_the_least_nested_of_equal_shapes():
     assert len(named.sides) == 16
 
 
+def test_parts_survive_saving(tmp_path):
+    shapes = [Side(WALL, "y_max", part=(1, None)), Side(BLOCK, "x_min", part=((0, 1), (1, 2.5)))]
+    save_shapes(tmp_path / "shapes.json", shapes)
+    loaded, _ = load_shapes(tmp_path / "shapes.json")
+    assert loaded == shapes
+
+
 def test_empty_boolean_names_its_label():
     part = Intersection(WALL, Rectangle((9, 9), 1, 1), label="bearing")
     with pytest.raises(GeometryError, match=r"Intersection \(label 'bearing'\) produced an empty"):
         build(part, SETTINGS)
+
+
+def test_saved_part_is_always_a_list_of_pairs():
+    data = shapes_to_dict(Side(WALL, "y_max", part=(0.2, 0.6)))
+    node = data["nodes"][data["roots"][0]]
+    assert node["part"] == [[0.2, 0.6]]
+    node["part"] = [0.2, 0.6]
+    with pytest.raises(ShapeFormatError, match=r"part: expected a list of \[from, to\] pairs"):
+        shapes_from_dict(data)
