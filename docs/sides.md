@@ -1,0 +1,96 @@
+# Named sides
+
+A `Side` is one named part of a shape's boundary: an edge of an area, a face of a solid or an
+end of a curve. It is a shape itself, so you label it and pass it to `build` like any other, and
+the matching part of the boundary becomes a physical group.
+
+```python
+from shapemesh import Disk, MeshSettings, Rectangle, Side, build
+
+hole = Disk((2, 1), 0.3)
+wall = Rectangle((0, 0), 4, 2) - hole
+mesh = build(
+    [
+        wall,
+        Side(wall, "y_max", label="top"),
+        Side(wall, "edge", source=hole, label="rim"),
+    ],
+    MeshSettings(element_size=0.1),
+)
+```
+
+Nothing has to be measured: the sides follow when the wall or the hole changes. A side adds no
+elements of a higher dimension, and shapes without a `Side` are meshed as before.
+
+## Names
+
+| Shape | Sides |
+|---|---|
+| `Rectangle` | `x_min`, `x_max`, `y_min`, `y_max` |
+| `Box` | the same, and `z_min`, `z_max` |
+| `Polygon` | `edge_0`, `edge_1`, ... or its `side_names` |
+| `Disk`, `EllipticalDisk` | `edge` |
+| `Cylinder` | `start`, `end`, `side` |
+| `Sphere` | `surface` |
+| `Line`, `CircleArc`, open `Polyline`, open `Path` | `start`, `end` |
+| `Extrude`, `Revolve`, `ExtrudeAlong` | `start`, `end`, and the sides of the operand |
+| `Translate`, `Rotate` | the sides of the operand |
+| `Difference` | the sides of the first operand |
+| `Union`, `Intersection` | none without `source` |
+
+`side_names(shape)` lists them.
+
+- A name says how a shape was made, not where it is. After `Rotate(wall, math.pi)` the side
+  `y_max` is at the bottom.
+- A side of an operand becomes the side it sweeps: `Side(Extrude(wall, (0, 0, 1)), "y_max")` is
+  the face above the edge `y_max`.
+- `start` of an extrusion is the operand and `end` is where it ends up. Something swept all the
+  way round has neither.
+- `edge_i` of a polygon runs from point `i` to the next one, so it changes when a point is added
+  before it. Give the edges names to avoid that. An entry can be `None`:
+  `Polygon(points, side_names=["foot", None, "back"])`.
+
+## Source
+
+`source` is the shape that a side comes from, when that is not the operand itself. It gives access
+to the sides of the shapes in a `Union` or `Intersection`, the sides that a cut made, and names
+that an extrusion uses itself. A source is found by value. If the shape holds several equal ones,
+the side is the one of all of them; to get one, use something that differs, such as the
+`Translate` around it.
+
+## What booleans do to a side
+
+After a boolean operation, a side is what it has in common with the boundary of the result.
+
+- A side that is cut into several parts stays one side.
+- Where a union joins two sides into one flat face or straight edge, Gmsh normally merges them. A
+  labelled side is kept apart, which adds a line or point there.
+- A side that is gone raises `GeometryError` in `build`, with the name and label of the side.
+
+Other shapes passed to `build` do not remove a side. Where a column stands on a wall, the wall's
+top is divided, and the part under the column belongs to both the wall and the column.
+
+## Part of a side
+
+Intersect a side with a shape of its dimension that lies on it:
+
+```python
+from shapemesh import Intersection, Line
+
+part = Intersection(Side(wall, "y_max"), Line((1, 2), (2.5, 2)), label="load")
+```
+
+## From the mesh to a name
+
+`build_sides` meshes like `build` and returns a `SideMesh`, which holds the entities of every side
+of the shapes. `sides_at(dim, tag)` gives the sides of one entity, for example the one under the
+cursor in a view. A side that is gone has no entities there and is not an error.
+
+Shapes can touch or overlap, so an entity can have several sides.
+
+## Limits
+
+- Edges and corners of solids have no names. They are where two sides meet.
+- `Side` itself has no named sides.
+- A boolean operation is repeated once to find its sides, and each side is compared with the
+  whole boundary. Finding all sides of a wall with 8 openings takes about 2 seconds.

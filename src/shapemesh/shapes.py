@@ -964,23 +964,37 @@ class Polygon(Shape):
 
     Args:
         points: Three or more vertices.
+        side_names: A name for each edge, for use with `Side`, or ``None``. Entry ``i`` names
+            the edge from point ``i`` to the next point; an entry may be ``None``. An edge
+            without a name is called ``edge_i``, which changes when a point is added before it.
         label: An optional physical-group name.
 
     Raises:
         GeometryError: If the vertices are not distinct, non-collinear, and
-            coplanar.
+            coplanar, or ``side_names`` does not hold a distinct name for each edge.
         LabelError: If ``label`` is invalid.
     """
 
     points: tuple[Vec3, ...]
+    side_names: tuple[str | None, ...] | None
 
-    def __init__(self, points: Sequence[Vec3Like], *, label: str | None = None) -> None:
+    def __init__(
+        self,
+        points: Sequence[Vec3Like],
+        *,
+        side_names: Sequence[str | None] | None = None,
+        label: str | None = None,
+    ) -> None:
         object.__setattr__(self, "label", label)
+        object.__setattr__(self, "side_names", side_names)
         object.__setattr__(self, "points", _normalize_point_sequence(points, type(self).__name__))
         self.__post_init__()
 
     def __post_init__(self) -> None:
         _validate_polygon(self.points)
+        if self.side_names is not None:
+            names = _normalize_side_names(self.side_names, len(self.points))
+            object.__setattr__(self, "side_names", names)
         Shape.__post_init__(self)
 
     @property
@@ -1446,6 +1460,21 @@ def _validate_polygon(points: tuple[Vec3, ...]) -> None:
         raise GeometryError("Polygon edges must not intersect or overlap (self-intersecting)")
 
 
+def _normalize_side_names(names: Sequence[str | None], count: int) -> tuple[str | None, ...]:
+    """Check the edge names of a polygon and return them as a tuple."""
+    if isinstance(names, (str, bytes)) or not isinstance(names, Sequence):
+        raise GeometryError("side_names must be a sequence with a name or None for each edge")
+    if len(names) != count:
+        raise GeometryError(f"side_names must have one entry for each of {count} edges")
+    for name in names:
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise GeometryError(f"a side name must be a non-empty string or None, got {name!r}")
+    used = [f"edge_{index}" if name is None else name for index, name in enumerate(names)]
+    if len(set(used)) != count:
+        raise GeometryError("side_names must be distinct")
+    return tuple(names)
+
+
 def _polygon_is_simple(points: tuple[Vec3, ...], normal: Vec3, scale: float) -> bool:
     """Return whether the closed boundary through ``points`` is a simple polygon.
 
@@ -1733,7 +1762,10 @@ class Translate(Shape):
         return self.operand.dimension
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
-        dimtags = self.operand._realize(gmsh)
+        return self._move(gmsh, self.operand._realize(gmsh))
+
+    def _move(self, gmsh: Any, dimtags: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Translate realized entities in place and return them."""
         gmsh.model.occ.translate(dimtags, self.offset.x, self.offset.y, self.offset.z)
         return dimtags
 
@@ -1791,7 +1823,10 @@ class Rotate(Shape):
         return self.operand.dimension
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
-        dimtags = self.operand._realize(gmsh)
+        return self._move(gmsh, self.operand._realize(gmsh))
+
+    def _move(self, gmsh: Any, dimtags: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Rotate realized entities in place and return them."""
         gmsh.model.occ.rotate(
             dimtags,
             self.pivot.x,
@@ -1866,9 +1901,13 @@ class Extrude(Shape):
         return self.operand.dimension + 1
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
-        source = self.operand._realize(gmsh)
+        return self._sweep(gmsh, self.operand._realize(gmsh))
+
+    def _sweep(self, gmsh: Any, source: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Sweep realized entities, which are consumed, and return what they swept."""
+        dimension = source[0][0] + 1
         out = gmsh.model.occ.extrude(source, self.offset.x, self.offset.y, self.offset.z)
-        result = _filter_extrusion_result(out, self.dimension, type(self).__name__)
+        result = _filter_extrusion_result(out, dimension, type(self).__name__)
         gmsh.model.occ.remove(source, recursive=True)
         return result
 
@@ -1931,7 +1970,11 @@ class Revolve(Shape):
         return self.operand.dimension + 1
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
-        source = self.operand._realize(gmsh)
+        return self._sweep(gmsh, self.operand._realize(gmsh))
+
+    def _sweep(self, gmsh: Any, source: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Sweep realized entities, which are consumed, and return what they swept."""
+        dimension = source[0][0] + 1
         out = gmsh.model.occ.revolve(
             source,
             self.pivot.x,
@@ -1942,7 +1985,7 @@ class Revolve(Shape):
             self.axis.z,
             self.angle,
         )
-        result = _filter_extrusion_result(out, self.dimension, type(self).__name__)
+        result = _filter_extrusion_result(out, dimension, type(self).__name__)
         gmsh.model.occ.remove(source, recursive=True)
         return result
 
@@ -1994,7 +2037,11 @@ class ExtrudeAlong(Shape):
         return self.operand.dimension + 1
 
     def _realize(self, gmsh: Any) -> list[tuple[int, int]]:
-        source = self.operand._realize(gmsh)
+        return self._sweep(gmsh, self.operand._realize(gmsh))
+
+    def _sweep(self, gmsh: Any, source: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Sweep realized entities, which are consumed, and return what they swept."""
+        dimension = source[0][0] + 1
         guide = self.guide._realize(gmsh)
         if isinstance(self.guide, Path):
             if len(guide) != len(self.guide.segments):
@@ -2008,7 +2055,7 @@ class ExtrudeAlong(Shape):
             raise GeometryError("guide must realize as one-dimensional curves")
         wire = gmsh.model.occ.addWire([tag for _, tag in guide], checkClosed=False)
         out = gmsh.model.occ.addPipe(source, wire, trihedron="DiscreteTrihedron")
-        result = _filter_extrusion_result(out, self.dimension, type(self).__name__)
+        result = _filter_extrusion_result(out, dimension, type(self).__name__)
         gmsh.model.occ.remove(source, recursive=True)
         gmsh.model.occ.remove(guide, recursive=True)
         return result

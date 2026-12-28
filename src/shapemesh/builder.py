@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -46,8 +47,9 @@ from .mesh import (
 )
 from .settings import MeshSettings
 from .shapes import Shape
+from .sides import Side, SideRealizer, sides_of
 
-__all__ = ["build"]
+__all__ = ["SideMesh", "build", "build_sides"]
 
 _LOCK = threading.RLock()
 
@@ -76,7 +78,68 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
         BuildError: If a Gmsh call fails.
         RuntimeError: If Gmsh must be initialized from a non-main thread.
     """
+    mesh, _ = _build(_normalize_shapes(shapes), (), settings)
+    return mesh
+
+
+@dataclass(frozen=True, slots=True)
+class SideMesh:
+    """A mesh together with the sides that its entities belong to.
+
+    Args:
+        mesh: The mesh.
+        sides: The ``(dim, tag)`` entities of every side of the shapes. A side that a boolean
+            operation removed has none.
+    """
+
+    mesh: Mesh
+    sides: Mapping[Side, tuple[tuple[int, int], ...]]
+
+    def sides_at(self, dim: int, tag: int) -> tuple[Side, ...]:
+        """Return the sides that entity ``(dim, tag)`` belongs to, possibly none.
+
+        Args:
+            dim: The dimension of the entity.
+            tag: The tag of the entity.
+
+        Returns:
+            Each side that covers the entity. Shapes that touch or overlap can share one.
+        """
+        return tuple(side for side, dimtags in self.sides.items() if (dim, tag) in dimtags)
+
+
+def build_sides(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> SideMesh:
+    """Mesh ``shapes`` like `build`, and find the named sides of every shape in the mesh.
+
+    This answers which side an entity is on, for example to let a user pick a side in a view.
+    The physical groups are those of `build`. Where a union joins two sides into one flat face
+    or straight edge, this mesh keeps them apart.
+
+    Args:
+        shapes: A shape or a sequence of shapes to mesh.
+        settings: The mesh settings.
+
+    Returns:
+        The mesh and the entities of each side.
+
+    Raises:
+        GeometryError: If ``shapes`` is empty or contains a non-shape.
+        ValueError: If an ``advanced`` option conflicts with an explicit
+            setting.
+        BuildError: If a Gmsh call fails.
+        RuntimeError: If Gmsh must be initialized from a non-main thread.
+    """
     shape_list = _normalize_shapes(shapes)
+    _validate_build(shape_list)
+    sides = dict.fromkeys(side for shape in shape_list for side in sides_of(shape))
+    mesh, found = _build(shape_list, tuple(sides), settings)
+    return SideMesh(mesh, found)
+
+
+def _build(
+    shape_list: list[Shape], sides: Sequence[Side], settings: MeshSettings
+) -> tuple[Mesh, dict[Side, tuple[tuple[int, int], ...]]]:
+    """Run the pipeline in a Gmsh model of its own."""
     _validate_build(shape_list)
     _validate_settings(settings)
 
@@ -106,7 +169,7 @@ def build(shapes: Shape | Sequence[Shape], settings: MeshSettings) -> Mesh:
             gmsh.model.add("shapemesh")
             added = True
             _apply_settings(gmsh, settings)
-            return _build_mesh(gmsh, shape_list, settings)
+            return _build_mesh(gmsh, shape_list, sides, settings)
         except ShapeMeshError:
             raise
         except Exception as exc:
@@ -212,19 +275,34 @@ def _capture_log(gmsh: Any) -> str:
 # -- pipeline --------------------------------------------------------------
 
 
-def _build_mesh(gmsh: Any, shapes: Sequence[Shape], settings: MeshSettings) -> Mesh:
+def _build_mesh(
+    gmsh: Any, shapes: Sequence[Shape], sides: Sequence[Side], settings: MeshSettings
+) -> tuple[Mesh, dict[Side, tuple[tuple[int, int], ...]]]:
     occ = gmsh.model.occ
     label_map: dict[tuple[str, int], set[tuple[int, int]]] = {}
     live: list[tuple[int, int]] = []
+    realizer = SideRealizer(gmsh)
     for shape in shapes:
-        dimtags = shape._realize(gmsh)
+        if isinstance(shape, Side):
+            dimtags = shape._check_left(realizer.realize(shape))
+        else:
+            dimtags = shape._realize(gmsh)
         live.extend(dimtags)
         if shape.label is not None:
             label_map.setdefault((shape.label, shape.dimension), set()).update(dimtags)
 
+    side_map: dict[Side, set[tuple[int, int]]] = {}
+    for side in sides:
+        dimtags = realizer.realize(side)
+        live.extend(dimtags)
+        side_map[side] = set(dimtags)
+    realizer.close()
+
     occ.synchronize()
     if len(live) > 1:
-        label_map = _fragment_remap(gmsh, live, label_map)
+        pieces = _fragment(gmsh, live)
+        label_map = _remap(label_map, pieces)
+        side_map = _remap(side_map, pieces)
     occ.synchronize()
 
     groups = _add_groups(gmsh, label_map)
@@ -234,27 +312,32 @@ def _build_mesh(gmsh: Any, shapes: Sequence[Shape], settings: MeshSettings) -> M
     gmsh.model.mesh.generate(max(dim, 1))
     if settings.optimize and not (dim == 0 and settings.order > 1):
         gmsh.model.mesh.optimize("" if settings.order == 1 else "HighOrder")
-    return _read_mesh(gmsh, groups)
+    found = {side: tuple(sorted(dimtags)) for side, dimtags in side_map.items()}
+    return _read_mesh(gmsh, groups), found
 
 
-def _fragment_remap(
-    gmsh: Any,
-    live: list[tuple[int, int]],
-    label_map: dict[tuple[str, int], set[tuple[int, int]]],
-) -> dict[tuple[str, int], set[tuple[int, int]]]:
+def _fragment(
+    gmsh: Any, live: list[tuple[int, int]]
+) -> dict[tuple[int, int], list[tuple[int, int]]]:
+    """Fragment all entities and return the pieces of each, in its own dimension."""
     occ = gmsh.model.occ
     _, outmap = occ.fragment(live, [], removeObject=True, removeTool=True)
     occ.synchronize()
-    index = {dimtag: i for i, dimtag in enumerate(live)}
-    remapped: dict[tuple[str, int], set[tuple[int, int]]] = {}
-    for (label, dim), dimtags in label_map.items():
-        outputs: set[tuple[int, int]] = set()
-        for dimtag in dimtags:
-            for out in outmap[index[dimtag]]:
-                if out[0] == dim:
-                    outputs.add(out)
-        remapped[(label, dim)] = outputs
-    return remapped
+    return {
+        dimtag: [piece for piece in pieces if piece[0] == dimtag[0]]
+        for dimtag, pieces in zip(live, outmap, strict=True)
+    }
+
+
+def _remap[Key](
+    entities: dict[Key, set[tuple[int, int]]],
+    pieces: dict[tuple[int, int], list[tuple[int, int]]],
+) -> dict[Key, set[tuple[int, int]]]:
+    """Replace the entities of each key by their pieces."""
+    return {
+        key: {piece for dimtag in dimtags for piece in pieces[dimtag]}
+        for key, dimtags in entities.items()
+    }
 
 
 def _add_groups(
