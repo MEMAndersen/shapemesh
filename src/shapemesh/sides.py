@@ -37,6 +37,7 @@ from typing import Any, cast
 from .constants import CONNECTIVITY_TOLERANCE
 from .errors import GeometryError
 from .shapes import (
+    _GLOBAL_AXES,
     Box,
     Circle,
     CircleArc,
@@ -63,12 +64,29 @@ from .shapes import (
     Vec3,
     _finite_float,
     _plane_axes,
+    _rotate_about_axis,
 )
 
-__all__ = ["Side", "SidePart", "side_names", "sides_of"]
+__all__ = ["Side", "SideDirection", "SidePart", "side_names", "sides_of"]
 
 type SidePart = Sequence[float | None] | Sequence[Sequence[float | None]]
 """A pair ``(from, to)``, or one for each direction of a side."""
+
+
+@dataclass(frozen=True, slots=True)
+class SideDirection:
+    """A direction to measure in along a `Side`.
+
+    Args:
+        length: How far the side reaches: a length, or an angle in radians.
+        is_angle: Whether the direction goes round, so that distances are angles.
+    """
+
+    length: float
+    is_angle: bool = False
+
+
+_AROUND = SideDirection(2.0 * math.pi, is_angle=True)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -163,13 +181,13 @@ class Side(Shape):
         Shape.__post_init__(self)
 
     def _normalize_part(self, part: object) -> tuple[tuple[float, float | None], ...]:
-        sizes = set(_sizes(self.operand, self.source, self.name))
-        if None in sizes:
+        layouts = list(_layouts(self.operand, self.source, self.name))
+        sizes = {layout.directions for layout in layouts if layout is not None}
+        if None in layouts:
             raise GeometryError(f"the side {self.name!r} cannot be divided with part")
         if len(sizes) > 1:
             raise GeometryError(f"part is unclear, because the sides {self.name!r} differ in size")
         (size,) = sizes
-        assert size is not None
         if not size:
             raise GeometryError(f"the side {self.name!r} is a point, so it has no parts")
         if not isinstance(part, Sequence) or isinstance(part, (str, bytes)):
@@ -185,9 +203,52 @@ class Side(Shape):
                 f"got {len(given)}"
             )
         return tuple(
-            _normalize_range(pair, extent, self.name)
-            for pair, extent in zip(given, size, strict=True)
+            _normalize_range(pair, direction, self.name)
+            for pair, direction in zip(given, size, strict=True)
         )
+
+    @property
+    def directions(self) -> tuple[SideDirection, ...]:
+        """The directions that ``part`` is measured in, for the whole side before cuts.
+
+        Empty if the side is a point or cannot be divided.
+        """
+        layout = self._layout()
+        return () if layout is None else layout.directions
+
+    def point_at(self, *distances: float) -> Vec3:
+        """Return the point at a distance along each of the `directions`.
+
+        The distances are measured as in ``part``, from where the whole side starts, also if this
+        is a part of it. They can go past the end, and cuts are left out of account. If equal
+        shapes give several sides, the point is on the first one.
+
+        Args:
+            distances: A length, or an angle in radians, for each direction.
+
+        Returns:
+            The point.
+
+        Raises:
+            GeometryError: If the side cannot be divided, or the number of distances differs from
+                the number of directions.
+
+        Examples:
+            >>> Side(Rectangle((1, 0), 4, 2), "y_max").point_at(0.5)
+            Vec3(x=1.5, y=2.0, z=0.0)
+        """
+        layout = self._layout()
+        if layout is None:
+            raise GeometryError(f"the side {self.name!r} has no directions to measure in")
+        if len(distances) != len(layout.directions):
+            raise GeometryError(
+                f"the side {self.name!r} has {len(layout.directions)} direction(s), "
+                f"got {len(distances)} distance(s)"
+            )
+        return layout.at([_finite_float(distance, "a distance") for distance in distances])
+
+    def _layout(self) -> _Layout | None:
+        return next(_layouts(self.operand, self.source, self.name))
 
     @property
     def dimension(self) -> int:
@@ -208,7 +269,9 @@ class Side(Shape):
         return dimtags
 
 
-def _normalize_range(pair: object, extent: _Extent, name: str) -> tuple[float, float | None]:
+def _normalize_range(
+    pair: object, direction: SideDirection, name: str
+) -> tuple[float, float | None]:
     if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)):
         raise GeometryError(f"part must hold pairs (from, to), got {pair!r}")
     ends = cast("Sequence[object]", pair)
@@ -216,18 +279,18 @@ def _normalize_range(pair: object, extent: _Extent, name: str) -> tuple[float, f
         raise GeometryError(f"part must hold pairs (from, to), got {pair!r}")
     start = _finite_float(ends[0], "the start of a part")
     end = None if ends[1] is None else _finite_float(ends[1], "the end of a part")
-    last = extent.length if end is None else end
-    slack = CONNECTIVITY_TOLERANCE * extent.length
+    last = direction.length if end is None else end
+    slack = CONNECTIVITY_TOLERANCE * direction.length
     if last <= start:
         raise GeometryError(f"a part of the side {name!r} must end after {start:g}, got {last:g}")
-    if extent.closed:
-        fits = last - start <= extent.length + slack
+    if direction.is_angle and _full_turn(direction.length):
+        fits = last - start <= direction.length + slack
     else:
-        fits = start >= -slack and last <= extent.length + slack
+        fits = start >= -slack and last <= direction.length + slack
     if not fits:
         raise GeometryError(
             f"the part from {start:g} to {last:g} is not on the side {name!r}, "
-            f"which is {extent.length:g} long"
+            f"which is {direction.length:g} long"
         )
     return start, end
 
@@ -379,25 +442,22 @@ def _walk(shape: Shape) -> Iterator[Shape]:
         yield from _walk(operand)
 
 
-# -- sizes --------------------------------------------------------------------
+# -- layout -------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
-class _Extent:
-    """How far a side reaches in one direction: a length, or an angle in radians."""
+class _Layout:
+    """The directions of a side before cuts, and the point at a distance along each of them."""
 
-    length: float
-    closed: bool = False
-
-
-_AROUND = _Extent(2.0 * math.pi, closed=True)
+    directions: tuple[SideDirection, ...]
+    at: Callable[[Sequence[float]], Vec3]
 
 
-def _sizes(shape: Shape, source: Shape | None, name: str) -> Iterator[tuple[_Extent, ...] | None]:
-    """The size of a side before cuts, for each place it is at; ``None`` if it has no directions."""
+def _layouts(shape: Shape, source: Shape | None, name: str) -> Iterator[_Layout | None]:
+    """The layout of a side for each place it is at; ``None`` if it has no directions."""
     if source is None or shape == source:
         if name in _own_names(shape):
-            yield _own_size(shape, name)
+            yield _own_layout(shape, name)
             return
         source = None
         inner = _default_operand(shape)
@@ -405,41 +465,107 @@ def _sizes(shape: Shape, source: Shape | None, name: str) -> Iterator[tuple[_Ext
     else:
         operands = _outermost(shape, source)
     for operand in operands:
-        for size in _sizes(operand, source, name):
-            match shape:
-                case Extrude(offset=offset) if size is not None:
-                    yield (*size, _Extent(offset.length()))
-                case Revolve(angle=angle) if size is not None:
-                    yield (*size, _AROUND if _full_turn(angle) else _Extent(abs(angle)))
-                case ExtrudeAlong():
-                    yield None
-                case _:
-                    yield size
+        for layout in _layouts(operand, source, name):
+            yield None if layout is None else _carried(layout, shape)
 
 
-def _own_size(shape: Shape, name: str) -> tuple[_Extent, ...] | None:
+def _carried(layout: _Layout, shape: Shape) -> _Layout | None:
+    """The layout that a side of an operand of ``shape`` has in ``shape``."""
+    at = layout.at
     match shape:
-        case Rectangle(dx=dx, dy=dy):
-            return (_Extent(dy if name[0] == "x" else dx),)
-        case Box(dx=dx, dy=dy, dz=dz):
-            return tuple(
-                _Extent(size)
-                for axis, size in zip("xyz", (dx, dy, dz), strict=True)
-                if axis != name[0]
+        case Translate() | Rotate():
+            return _Layout(layout.directions, lambda steps: _moved(at(steps), shape))
+        case Extrude(offset=offset):
+            way = offset.normalized()
+            return _Layout(
+                (*layout.directions, SideDirection(offset.length())),
+                lambda steps: at(steps[:-1]) + _scaled(way, steps[-1]),
             )
+        case Revolve(operand=operand, angle=angle, pivot=pivot, axis=axis):
+            sign = math.copysign(1.0, angle)
+            return _Layout(
+                (*layout.directions, SideDirection(abs(angle), is_angle=True)),
+                lambda steps: _moved(
+                    at(steps[:-1]), Rotate(operand, sign * steps[-1], pivot=pivot, axis=axis)
+                ),
+            )
+        case ExtrudeAlong():
+            return None
+        case _:
+            return layout
+
+
+def _own_layout(shape: Shape, name: str) -> _Layout | None:
+    """The layout of a side that ``shape`` makes itself."""
+    match shape:
+        case Rectangle(origin=origin, dx=dx, dy=dy):
+            corner = origin + Vec3(dx if name == "x_max" else 0, dy if name == "y_max" else 0)
+            way, length = (Vec3(0, 1), dy) if name[0] == "x" else (Vec3(1, 0), dx)
+            return _flat(corner, (way, length))
+        case Box(origin=origin, dx=dx, dy=dy, dz=dz):
+            axes = list(zip("xyz", _GLOBAL_AXES, (dx, dy, dz), strict=True))
+            corner = origin
+            if name.endswith("max"):
+                corner += next(_scaled(way, size) for axis, way, size in axes if axis == name[0])
+            return _flat(corner, *((way, size) for axis, way, size in axes if axis != name[0]))
         case Polygon():
             start, end = _polygon_edge(shape, name)
-            return (_Extent((end - start).length()),)
-        case Disk():
-            return (_AROUND,)
-        case Cylinder(start=start, end=end) if name == "side":
-            return (_AROUND, _Extent((end - start).length()))
+            return _flat(start, ((end - start).normalized(), (end - start).length()))
+        case Disk(center=center, radius=radius, normal=normal):
+            return _Layout((_AROUND,), lambda steps: _on_circle(center, radius, normal, steps[0]))
+        case Cylinder(start=start, end=end, radius=radius) if name == "side":
+            axis = (end - start).normalized()
+            return _Layout(
+                (_AROUND, SideDirection((end - start).length())),
+                lambda steps: _on_circle(start, radius, axis, steps[0]) + _scaled(axis, steps[1]),
+            )
+        case Extrude(operand=Rectangle() as area) | Revolve(operand=Rectangle() as area):
+            cap = _flat(area.origin, (Vec3(1, 0), area.dx), (Vec3(0, 1), area.dy))
+            return cap if name == "start" else _carried(cap, _to_end(shape, area))
         case Line() | CircleArc() | Polyline() | Path():
-            return ()
-        case Extrude(operand=Rectangle(dx=dx, dy=dy)) | Revolve(operand=Rectangle(dx=dx, dy=dy)):
-            return (_Extent(dx), _Extent(dy))
+            point = shape.start if name == "start" else shape.end
+            return _Layout((), lambda _: point)
         case _:
             return None
+
+
+def _flat(corner: Vec3, *ways: tuple[Vec3, float]) -> _Layout:
+    """The layout of a straight edge or a flat face, from unit directions and lengths."""
+
+    def at(steps: Sequence[float]) -> Vec3:
+        point = corner
+        for step, (way, _) in zip(steps, ways, strict=True):
+            point += _scaled(way, step)
+        return point
+
+    return _Layout(tuple(SideDirection(length) for _, length in ways), at)
+
+
+def _to_end(shape: Extrude | Revolve, area: Shape) -> Translate | Rotate:
+    """The move of ``area`` from the start of a sweep to its end."""
+    if isinstance(shape, Extrude):
+        return Translate(area, shape.offset)
+    return Rotate(area, shape.angle, pivot=shape.pivot, axis=shape.axis)
+
+
+def _moved(point: Vec3, move: Translate | Rotate) -> Vec3:
+    if isinstance(move, Translate):
+        return point + move.offset
+    return move.pivot + _rotate_about_axis(point - move.pivot, move.angle, move.axis)
+
+
+def _on_circle(center: Vec3, radius: float, normal: Vec3, angle: float) -> Vec3:
+    """The point at an angle from the local x-axis of a circle."""
+    _, x_axis, y_axis = _plane_axes(normal, None)
+    return (
+        center
+        + _scaled(x_axis, radius * math.cos(angle))
+        + _scaled(y_axis, radius * math.sin(angle))
+    )
+
+
+def _scaled(vector: Vec3, factor: float) -> Vec3:
+    return Vec3(vector.x * factor, vector.y * factor, vector.z * factor)
 
 
 def _polygon_edge(polygon: Polygon, name: str) -> tuple[Vec3, Vec3]:
@@ -597,10 +723,6 @@ def _part_of_sweep(
     return turned, Revolve(operand, sign * (angle - start), pivot=shape.pivot, axis=shape.axis)
 
 
-def _scaled(vector: Vec3, factor: float) -> Vec3:
-    return Vec3(vector.x * factor, vector.y * factor, vector.z * factor)
-
-
 def _common(
     gmsh: Any, sides: list[tuple[int, int]], boundary: list[tuple[int, int]]
 ) -> dict[tuple[int, int], list[tuple[int, int]]]:
@@ -673,63 +795,34 @@ def _own_side(
 
 def _own_part(shape: Shape, name: str, part: _Part) -> Shape:
     """The part of a side that ``shape`` makes itself, as a shape."""
-    size = _own_size(shape, name)
-    assert size is not None
+    layout = _own_layout(shape, name)
+    assert layout is not None
+    at = layout.at
     ranges = [
-        (start, extent.length if end is None else end)
-        for (start, end), extent in zip(part, size, strict=True)
+        (start, direction.length if end is None else end)
+        for (start, end), direction in zip(part, layout.directions, strict=True)
     ]
     first, last = ranges[0]
+    angle = min(last - first, 2.0 * math.pi)
     match shape:
-        case Rectangle(origin=o, dx=dx, dy=dy):
-            corner = o + Vec3(dx if name == "x_max" else 0.0, dy if name == "y_max" else 0.0)
-            way = Vec3(0, 1) if name[0] == "x" else Vec3(1, 0)
-            return Line(corner + _scaled(way, first), corner + _scaled(way, last))
+        case Rectangle() | Polygon():
+            return Line(at([first]), at([last]))
         case Box():
-            corners = _box_face(shape, name)
-            # The corners go around the face, starting where both directions start.
-            ways = [(corners[1] - corners[0]).normalized(), (corners[3] - corners[0]).normalized()]
-            return Polygon(
-                [
-                    corners[0] + _scaled(ways[0], ranges[0][i]) + _scaled(ways[1], ranges[1][j])
-                    for i, j in ((0, 0), (1, 0), (1, 1), (0, 1))
-                ]
-            )
-        case Polygon():
-            start, end = _polygon_edge(shape, name)
-            way = (end - start).normalized()
-            return Line(start + _scaled(way, first), start + _scaled(way, last))
+            low, high = ranges[1]
+            return Polygon([at([first, low]), at([last, low]), at([last, high]), at([first, high])])
         case Disk(center=center, radius=radius, normal=normal):
-            if math.isclose(last - first, 2.0 * math.pi):
+            if math.isclose(angle, 2.0 * math.pi):
                 return Circle(center, radius, normal=normal)
-            rim = _on_circle(center, radius, normal, first)
-            return CircleArc(center, rim, last - first, normal=normal)
-        case Cylinder(start=start, end=end, radius=radius):
-            axis = (end - start).normalized()
-            foot = _on_circle(start, radius, axis, first)
-            line = Line(foot + _scaled(axis, ranges[1][0]), foot + _scaled(axis, ranges[1][1]))
-            angle = min(last - first, 2.0 * math.pi)
-            return Revolve(line, angle, pivot=start, axis=axis)
+            return CircleArc(center, at([first]), angle, normal=normal)
+        case Cylinder(start=start, end=end):
+            line = Line(at([first, ranges[1][0]]), at([first, ranges[1][1]]))
+            return Revolve(line, angle, pivot=start, axis=end - start)
         case Extrude(operand=Rectangle() as area) | Revolve(operand=Rectangle() as area):
-            (x0, x1), (y0, y1) = ranges
-            cap = Rectangle(area.origin + Vec3(x0, y0), x1 - x0, y1 - y0)
-            if name == "start":
-                return cap
-            if isinstance(shape, Extrude):
-                return Translate(cap, shape.offset)
-            return Rotate(cap, shape.angle, pivot=shape.pivot, axis=shape.axis)
+            low, high = ranges[1]
+            cap = Rectangle(area.origin + Vec3(first, low), last - first, high - low)
+            return cap if name == "start" else _to_end(shape, cap)
         case _:
             raise AssertionError(f"{type(shape).__name__} has no parts of {name!r}")
-
-
-def _on_circle(center: Vec3, radius: float, normal: Vec3, angle: float) -> Vec3:
-    """The point at an angle from the local x-axis of a circle."""
-    _, x_axis, y_axis = _plane_axes(normal, None)
-    return (
-        center
-        + _scaled(x_axis, radius * math.cos(angle))
-        + _scaled(y_axis, radius * math.sin(angle))
-    )
 
 
 def _box_face(box: Box, name: str) -> list[Vec3]:

@@ -84,7 +84,7 @@ A face has two directions, and `part` has a pair for each:
 | Side | Directions |
 |---|---|
 | Edge of a `Rectangle` | along x or y, from the lower corner |
-| Edge of a `Polygon` | from point `i` to the next one |
+| Edge of a `Polygon` | from point `i` to the next one, so it can run down or to the left |
 | Face of a `Box` | the two axes of the face, in the order x, y, z |
 | `edge` of a `Disk` | angle in radians, from the local x-axis |
 | `side` of a `Cylinder` | angle in radians, then length from `start` |
@@ -98,6 +98,18 @@ A face has two directions, and `part` has a pair for each:
 - The other sides, such as the surface of a `Sphere`, the rim of an `EllipticalDisk` and what
   `ExtrudeAlong` sweeps, have no parts. Intersect such a side with a shape of its dimension that
   lies on it.
+
+`side.directions` gives the length of each direction and whether it is an angle, and
+`side.point_at(...)` the point at a distance along each:
+
+```python
+top = Side(wall, "y_max")
+top.directions  # (SideDirection(length=4.0, is_angle=False),)
+top.point_at(1)  # Vec3(x=1.0, y=2.0, z=0.0)
+```
+
+The side of a hole is measured on the shape that cut it. If a `Cylinder` starts 1 below a slab,
+the part inside the slab starts at 1.
 
 ## From the mesh to a name
 

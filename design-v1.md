@@ -313,6 +313,7 @@ groups: dict[tuple[str, int], set[tuple[int, int]]] = {}
 - All sides of one shape are realized together, with a single intersection for each boolean, because each call to Gmsh is slow. If the shape itself is built too, Gmsh gives its boundary and the boolean is not repeated.
 - No side depends on Gmsh tags, on the order of faces, or on comparing coordinates, except that the caps of a `Cylinder` are told apart by which end is nearer.
 - `part` is measured on the side before cuts. It is applied where the side is made, so it goes through the same transforms and booleans as the whole side.
+- `Side.directions` and `Side.point_at` say where a side starts and runs, without Gmsh. The geometry of a part made by a primitive comes from the same layout, so the two agree.
 - `build_sides` realizes every side of the shapes next to them and returns the entities of each with the mesh. It adds no physical groups.
 
 ### 7.3 Mesh structures

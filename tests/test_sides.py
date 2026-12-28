@@ -16,6 +16,7 @@
 # along with shapemesh. If not, see <https://www.gnu.org/licenses/>.
 
 import dataclasses
+import itertools
 import math
 import random
 
@@ -48,9 +49,11 @@ from shapemesh import (
     Rotate,
     ShapeFormatError,
     Side,
+    SideDirection,
     Sphere,
     Translate,
     Union,
+    Vec3,
     build,
     build_sides,
     load_shapes,
@@ -405,37 +408,37 @@ SOLID = Extrude(WALL, (0, 0, 1))
 QUARTER = math.pi / 2
 
 
-@pytest.mark.parametrize(
-    ("shape", "name", "part", "low", "high"),
-    [
-        (WALL, "y_max", (1, 2.5), (1, 2, 0), (2.5, 2, 0)),
-        (WALL, "x_max", (0.5, None), (4, 0.5, 0), (4, 2, 0)),
-        (Polygon([(0, 0), (2, 0), (0, 1)]), "edge_2", (0, 0.25), (0, 0.75, 0), (0, 1, 0)),
-        (Translate(WALL, (10, 5)), "y_max", (1, 2.5), (11, 7, 0), (12.5, 7, 0)),
-        (Rotate(WALL, math.pi), "y_max", (1, 2.5), (-2.5, -2, 0), (-1, -2, 0)),
-        (BLOCK, "z_max", ((0.2, 0.7), (1, None)), (0.2, 1, 3), (0.7, 2, 3)),
-        (BLOCK, "y_min", ((0, None), (1, 2)), (0, 0, 1), (1, 0, 2)),
-        (Disk((0, 0), 1), "edge", (0, QUARTER), (0, 0, 0), (1, 1, 0)),
-        (Disk((0, 0), 1), "edge", (-QUARTER, 0), (0, -1, 0), (1, 0, 0)),
-        (Extrude(Disk((0, 0), 1), (0, 0, 4)), "edge", ((0, QUARTER), (1, 2)), (0, 0, 1), (1, 1, 2)),
-        (SOLID, "y_max", ((1, 2), (0.25, 0.5)), (1, 2, 0.25), (2, 2, 0.5)),
-        (SOLID, "end", ((1, 2), (0.5, 1.5)), (1, 0.5, 1), (2, 1.5, 1)),
-        (
-            Revolve(PROFILE, math.pi, axis=(0, 1, 0)),
-            "x_max",
-            ((0.5, 1), (0, QUARTER)),
-            (0, 0.5, -2),
-            (2, 1, 0),
-        ),
-        (
-            Revolve(PROFILE, -math.pi, axis=(0, 1, 0)),
-            "x_max",
-            ((0.5, 1), (QUARTER, None)),
-            (-2, 0.5, 0),
-            (0, 1, 2),
-        ),
-    ],
-)
+PARTS = [
+    (WALL, "y_max", (1, 2.5), (1, 2, 0), (2.5, 2, 0)),
+    (WALL, "x_max", (0.5, None), (4, 0.5, 0), (4, 2, 0)),
+    (Polygon([(0, 0), (2, 0), (0, 1)]), "edge_2", (0, 0.25), (0, 0.75, 0), (0, 1, 0)),
+    (Translate(WALL, (10, 5)), "y_max", (1, 2.5), (11, 7, 0), (12.5, 7, 0)),
+    (Rotate(WALL, math.pi), "y_max", (1, 2.5), (-2.5, -2, 0), (-1, -2, 0)),
+    (BLOCK, "z_max", ((0.2, 0.7), (1, None)), (0.2, 1, 3), (0.7, 2, 3)),
+    (BLOCK, "y_min", ((0, None), (1, 2)), (0, 0, 1), (1, 0, 2)),
+    (Disk((0, 0), 1), "edge", (0, QUARTER), (0, 0, 0), (1, 1, 0)),
+    (Disk((0, 0), 1), "edge", (-QUARTER, 0), (0, -1, 0), (1, 0, 0)),
+    (Extrude(Disk((0, 0), 1), (0, 0, 4)), "edge", ((0, QUARTER), (1, 2)), (0, 0, 1), (1, 1, 2)),
+    (SOLID, "y_max", ((1, 2), (0.25, 0.5)), (1, 2, 0.25), (2, 2, 0.5)),
+    (SOLID, "end", ((1, 2), (0.5, 1.5)), (1, 0.5, 1), (2, 1.5, 1)),
+    (
+        Revolve(PROFILE, math.pi, axis=(0, 1, 0)),
+        "x_max",
+        ((0.5, 1), (0, QUARTER)),
+        (0, 0.5, -2),
+        (2, 1, 0),
+    ),
+    (
+        Revolve(PROFILE, -math.pi, axis=(0, 1, 0)),
+        "x_max",
+        ((0.5, 1), (QUARTER, None)),
+        (-2, 0.5, 0),
+        (0, 1, 2),
+    ),
+]
+
+
+@pytest.mark.parametrize(("shape", "name", "part", "low", "high"), PARTS)
 def test_part_is_measured_from_the_start_of_the_side(shape, name, part, low, high):
     mesh, entities = _built(Side(shape, name, part=part))
     np.testing.assert_allclose(_box_of(mesh, entities), [low, high], atol=1e-6)
@@ -534,3 +537,35 @@ def test_saved_part_is_always_a_list_of_pairs():
     node["part"] = [0.2, 0.6]
     with pytest.raises(ShapeFormatError, match=r"part: expected a list of \[from, to\] pairs"):
         shapes_from_dict(data)
+
+
+@pytest.mark.parametrize(("shape", "name", "part", "low", "high"), PARTS)
+def test_points_of_a_side_agree_with_its_parts(shape, name, part, low, high):
+    side = Side(shape, name, part=part)
+    ranges = [
+        (start, direction.length if end is None else end)
+        for (start, end), direction in zip(side.part, side.directions, strict=True)
+    ]
+    corners = [side.point_at(*ends) for ends in itertools.product(*ranges)]
+    points = np.array([(p.x, p.y, p.z) for p in corners])
+    np.testing.assert_allclose([points.min(axis=0), points.max(axis=0)], [low, high], atol=1e-9)
+
+
+def test_directions_of_a_cylinder_side():
+    side = Side(Cylinder((0, 0, 1), (0, 0, 3), 0.5), "side")
+    assert side.directions == (SideDirection(2 * math.pi, is_angle=True), SideDirection(2.0))
+    zero, up = side.point_at(0, 0), side.point_at(QUARTER, 1.5)
+    np.testing.assert_allclose((zero.x, zero.y, zero.z), (0.5, 0, 1), atol=RTOL)
+    np.testing.assert_allclose((up.x, up.y, up.z), (0, 0.5, 2.5), atol=RTOL)
+
+
+def test_sides_without_directions():
+    end = Side(Line((0, 0), (1, 2)), "end")
+    assert end.directions == ()
+    assert end.point_at() == Vec3(1, 2)
+    surface = Side(Sphere((0, 0, 0), 1), "surface")
+    assert surface.directions == ()
+    with pytest.raises(GeometryError, match="no directions"):
+        surface.point_at(0, 0)
+    with pytest.raises(GeometryError, match=r"has 1 direction\(s\), got 2"):
+        Side(WALL, "y_max").point_at(1, 2)

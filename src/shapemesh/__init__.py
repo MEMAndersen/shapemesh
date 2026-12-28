@@ -79,7 +79,7 @@ from .shapes import (
     Vec3Like,
 )
 from .shapes_io import load_shapes, save_shapes, shapes_from_dict, shapes_to_dict
-from .sides import Side, side_names, sides_of
+from .sides import Side, SideDirection, side_names, sides_of
 
 # Hatchling reads this value; keep it as the single source of truth.
 __version__ = "0.4.0"
@@ -130,6 +130,7 @@ __all__ = [
     "ShapeFormatError",
     "ShapeMeshError",
     "Side",
+    "SideDirection",
     "SideMesh",
     "Sphere",
     "Translate",
